@@ -40,6 +40,30 @@ def test_empty_scene_and_nonzero_start_keep_frame_count():
     assert page.evaluate.call_args.args[1] == 12
 
 
+@pytest.mark.parametrize("failure", ["setup", "capture"])
+def test_direct_capture_failure_keeps_all_timestamps(failure):
+    from playwright.sync_api import Error
+
+    scene = {"fps": 10, "mode": "karaoke", "groups": [{"start": 0, "end": 1}]}
+    page = MagicMock()
+    page.screenshot.side_effect = lambda **_: f"{page.evaluate.call_args.args[1]} ".encode()
+    client = page.context.new_cdp_session.return_value
+    results = ([Error("unsupported session override")] if failure == "setup" else
+               [None, {"data": "MC4wIA=="}, Error("unsupported screenshot")])
+    client.send.side_effect = results
+    stream, metrics = io.BytesIO(), {}
+
+    with browser._png_capture(page, metrics) as capture:
+        browser._write_browser_frames(page, scene, stream, duration=.4, metrics=metrics, capture=capture)
+
+    assert stream.getvalue() == b"0.0 0.1 0.2 0.3 "
+    assert page.screenshot.call_count == (4 if failure == "setup" else 3)
+    assert client.send.call_count == len(results)
+    assert metrics["capture_backend"] == ("playwright" if failure == "setup" else "cdp")
+    assert bool(metrics.get("capture_fallback")) is (failure == "capture")
+    client.detach.assert_called_once()
+
+
 def test_source_acquisition_extracts_once_and_preserves_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(job, "WORK_DIR", tmp_path)
     monkeypatch.setattr(job, "_ensure_deno", lambda: None)
