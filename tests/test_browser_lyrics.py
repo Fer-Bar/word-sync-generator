@@ -370,8 +370,8 @@ def test_completed_line_stays_yellow_after_engine_removes_highlight(browser_font
 
 
 @pytest.mark.parametrize("mode", ["lyrics", "karaoke"])
-def test_blank_frame_reuse_matches_every_original_frame(browser_font, mode):
-    from karaoke_app.browser_lyrics import _write_browser_frames
+def test_direct_png_and_blank_reuse_match_every_original_frame(browser_font, mode):
+    from karaoke_app.browser_lyrics import _png_capture, _write_browser_frames
 
     transcript = {"segments": [
         {"start": 1, "end": 1.6, "words": [{"text": "First", "start": 1, "end": 1.6}]},
@@ -395,9 +395,11 @@ def test_blank_frame_reuse_matches_every_original_frame(browser_font, mode):
             self.index += 1
 
     frames, metrics = Frames(), {}
-    with browser_scene(scene, browser_font) as page:
-        _write_browser_frames(page, scene, frames, duration=6, metrics=metrics)
+    with browser_scene(scene, browser_font) as page, _png_capture(page, metrics) as capture:
+        _write_browser_frames(page, scene, frames, duration=6, metrics=metrics, capture=capture)
     assert frames.index == 36
+    assert metrics["capture_backend"] == "cdp"
+    assert not metrics.get("capture_fallback")
     assert metrics["reused_blank_frames"] >= 6
 
 

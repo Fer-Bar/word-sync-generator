@@ -83,6 +83,10 @@ incluidas transferencias y cierre; `gpu_requested` indica la GPU solicitada, no 
 Los tiempos de etapas concurrentes no se suman para obtener el total.
 
 El render captura Braccato en Chromium y envía PNGs al compositor FFmpeg.
+Usa captura PNG directa por CDP para evitar la preparación de Playwright en cada
+fotograma. Si no está disponible o falla, vuelve a la captura de Playwright sin
+saltar fotogramas. El informe apunta el método inicial en `capture_backend` y
+marca `capture_fallback` si cambia a mitad del render.
 Reutiliza capturas vacías sin eliminar fotogramas. `draw_seconds`, `screenshot_seconds`,
 `captured_frames` y `reused_blank_frames` permiten distinguir dibujo y captura;
 `pipe_seconds` incluye espera por FFmpeg. NVENC se comprueba antes de usarse y tiene respaldo

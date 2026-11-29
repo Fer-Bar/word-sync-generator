@@ -152,6 +152,8 @@ uv run karaoke preview outputs/JOB_ID --mode lyrics --start 15 --duration 8 --ou
 
 El preview muestra letras y fondo; la composición final añade intro y, solo si eliges
 `--logo ./mi-logo.png`, tu marca de agua. No se distribuyen logos personales.
+Plus usa captura PNG rápida en Chromium con respaldo automático; no requiere cambiar
+el navegador ni la configuración del proyecto.
 [Opciones visuales](docs/visuals.md).
 
 ### 3. Renderizar

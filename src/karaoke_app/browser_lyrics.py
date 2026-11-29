@@ -1,6 +1,7 @@
 """Frame-accurate capture of the original Braccato word animations in Chromium."""
 
 import asyncio
+import base64
 import concurrent.futures
 import json
 import logging
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -210,12 +211,60 @@ def frame_has_lyrics(scene: dict, seconds: float) -> bool:
     return seconds <= selected["end"] + .35
 
 
-def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=None):
+@contextmanager
+def _png_capture(page, metrics):
+    """Keep transparency enabled across captures and fall back on CDP errors."""
+    from playwright.sync_api import Error
+
+    def standard():
+        return page.screenshot(omit_background=True, animations="allow")
+
+    client = None
+    try:
+        try:
+            client = page.context.new_cdp_session(page)
+            client.send("Emulation.setDefaultBackgroundColorOverride", {"color": {"r": 0, "g": 0, "b": 0, "a": 0}})
+        except Error as error:
+            LOGGER.debug("Direct frame capture unavailable; using Playwright screenshots: %s", error)
+            metrics["capture_backend"] = "playwright"
+            yield standard
+            return
+
+        metrics["capture_backend"] = "cdp"
+        direct = True
+
+        def capture():
+            nonlocal direct
+            if direct:
+                try:
+                    result = client.send("Page.captureScreenshot", {
+                        "format": "png", "fromSurface": True, "captureBeyondViewport": False,
+                        "optimizeForSpeed": True,
+                    })
+                    return base64.b64decode(result["data"])
+                except Error as error:
+                    LOGGER.debug("Direct frame capture failed; using Playwright screenshots: %s", error)
+                    direct = False
+                    metrics["capture_fallback"] = True
+            return standard()
+
+        yield capture
+    finally:
+        if client is not None:
+            with suppress(Error):
+                client.detach()
+
+
+def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=None, capture=None):
     fps = scene["fps"]
     count = max(1, math.ceil(duration * fps))
     blank = None
     last_progress = time.perf_counter()
     stats = metrics if metrics is not None else {}
+    if capture is None:
+        def capture():
+            return page.screenshot(omit_background=True, animations="allow")
+
     stats.update(frames=count, captured_frames=0, reused_blank_frames=0,
                  draw_seconds=0.0, screenshot_seconds=0.0, pipe_seconds=0.0)
     for index in range(count):
@@ -229,7 +278,7 @@ def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=Non
             page.evaluate("time => window.renderFrame(time)", instant)
             stats["draw_seconds"] += time.perf_counter() - began
             began = time.perf_counter()
-            png = page.screenshot(omit_background=True, animations="allow")
+            png = capture()
             stats["screenshot_seconds"] += time.perf_counter() - began
             stats["captured_frames"] += 1
             if not visible:
@@ -259,7 +308,9 @@ def _encode_browser_video_sync(scene, font, command, *, duration, start=0, asset
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors, stdout=subprocess.DEVNULL)
         try:
             try:
-                _write_browser_frames(page, scene, process.stdin, duration=duration, start=start, metrics=metrics)
+                with _png_capture(page, metrics if metrics is not None else {}) as capture:
+                    _write_browser_frames(page, scene, process.stdin, duration=duration, start=start,
+                                          metrics=metrics, capture=capture)
                 process.stdin.close()
             except BrokenPipeError:
                 # FFmpeg may reject an encoder before consuming the first frame.
