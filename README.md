@@ -83,11 +83,13 @@ entorno aislado al preparar o renderizar.
 Las rutas `/content/...` de los logs pertenecen a Colab; los resultados se descargan
 a `outputs/` en tu máquina (o al directorio elegido con `--output-dir`).
 
-**La preparación prioriza la calidad y siempre ajusta la letra al audio:** usa Whisper
-como evidencia independiente y CTC para alinear el texto conocido, también cuando LRCLIB
-aporta un LyricsFile con word sync. Los tiempos del proveedor sirven como referencia;
-no se aceptan como resultado final solo porque coincidan los metadatos. Los tiempos
-incompatibles se excluyen de las ventanas de recuperación, pero se conserva la letra.
+**La preparación contrasta la letra con la grabación.** Entre referencias de la misma
+identidad se prefiere la que trae tiempos válidos por palabra a un LRC por línea.
+Se descartan los registros automáticos cuya letra termina fuera del audio. Cuando la edición
+y la duración son compatibles y la transcripción aporta anclas suficientes sin desfase grave,
+se conservan los tiempos por palabra de LRCLIB (`word_timing: provided`). Si solo hay inicios,
+el final se toma del siguiente inicio o del final de la línea. Sin evidencia suficiente se
+recurre a la alineación acústica; los tiempos incompatibles no se usan como anclas.
 Se preservan el texto y la estructura de la variante seleccionada; `plainLyrics` no
 sobrescribe un LyricsFile nativo. El registro original queda en `lrclib_record.json`.
 Sin letra utilizable, se transcribe. Un TXT explícito mantiene prioridad. Las recuperaciones

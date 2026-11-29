@@ -211,6 +211,7 @@ def _run_pipeline(config: dict[str, Any]) -> None:
                 performance=performance,
                 original_audio=original_audio,
             )
+            preparation["timing_policy"] = alignment.get("timing_policy", "acoustic")
         except Exception as error:
             checkpoint = {
                 "status": "lyrics_failed",
@@ -763,7 +764,17 @@ def _prepare_lyrics(
         _save_lyrics_evidence(artifacts_dir, "lyrics_reference.json", evidence)
         _save_lyrics_evidence(artifacts_dir, "lyrics_validation.json", validation)
 
-    if document is not None and transcript:
+    native = False
+    if document is not None and evidence.get("source") == "lrclib" and timing_reference is not None:
+        if _has_complete_word_timings(timing_reference):
+            check = references.alignment_anchor_check(timing_reference, document["lines"], validation)
+            close = sum(
+                abs(line["start_ms"] - diag["anchor"]["start_ms"]) <= 1500
+                and abs(line["words"][-1]["start_ms"] - diag["anchor"]["end_ms"]) <= 2500
+                for line, diag in zip(timing_reference["lines"], validation["lines"], strict=True) if diag.get("anchor")
+            )
+            native = check["status"] == "checked" and not check["severe_deviations"] and close >= 2
+    if document is not None and transcript and not native:
         document, evidence = _adapt_recording_reference(document, evidence, transcript, metadata, inspect_presence)
         _save_lyrics_evidence(artifacts_dir, "lyrics_reference.json", evidence)
         if not document["lines"]:
@@ -774,7 +785,11 @@ def _prepare_lyrics(
     lyrics = None
     acoustic_candidates = []
     attempts = []
-    if document is not None:
+    if native:
+        lyrics = timing_reference
+        grouping = {"estimated_words": 0}
+        provenance.update(strategy="native_word_sync", engine="lrclib", word_timing="provided")
+    elif document is not None:
         candidates = [(record, document, evidence)]
         for alternative in (record or {}).get("alignment_alternatives", []):
             alt_document, alt_evidence = _resolve_reference(metadata, config, alternative)
@@ -907,7 +922,8 @@ def _prepare_lyrics(
                 ],
             )
 
-    phrase_checks = _review_phrase_boundaries(lyrics, transcript, vocals_path, config, alignment_context)
+    phrase_checks = [] if native else _review_phrase_boundaries(
+        lyrics, transcript, vocals_path, config, alignment_context)
     if phrase_checks:
         validation["phrase_boundaries"] = phrase_checks
     uncertain = any(item["status"] == "needs_review" for item in phrase_checks)
@@ -915,7 +931,7 @@ def _prepare_lyrics(
         validation["possible_track_headings"] = evidence["possible_track_headings"]
         uncertain = True
     validation["needs_review"] |= uncertain
-    boundary_check = _check_vocal_boundaries(vocals_path, lyrics["lines"])
+    boundary_check = {"status": "native_preserved"} if native else _check_vocal_boundaries(vocals_path, lyrics["lines"])
     if evidence.get("recording_presence"):
         validation["recording_presence"] = evidence["recording_presence"]
         provenance["recording_presence"] = {
@@ -940,7 +956,7 @@ def _prepare_lyrics(
                 if drift > 1500:
                     diagnostic["needs_review"] = True
                     validation["needs_review"] = True
-    quality = references.timing_quality(lyrics)
+    quality = _provider_timing_quality(lyrics) if native else references.timing_quality(lyrics)
     if document is not None and transcript:
         anchor_check = references.alignment_anchor_check(lyrics, lyrics["lines"], validation)
         provenance["asr_anchor_check"] = anchor_check
@@ -982,7 +998,7 @@ def _prepare_lyrics(
         "reference_source": evidence["source"],
         "grouping": evidence.get("grouping"),
         "needs_review": validation["needs_review"],
-        "timing_policy": "acoustic",
+        "timing_policy": "native_word_sync" if native else "acoustic",
         "provided_timing_check": evidence.get("provided_timing_check"),
         "acoustic_verification": validation["acoustic_verification"],
         "timing_quality": quality,
@@ -1719,10 +1735,22 @@ def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str,
             diagnostics.append({"id": candidate["id"], "rejected": str(error)})
             rejected["invalid_lyrics"] += 1
             continue
-        check = references.timing_quality(document, require_words=False)
+        check = _provider_timing_quality(document)
+        if duration and any(isinstance(line.get("end_ms"), int | float) and line["end_ms"] > float(duration) * 1000 + 80
+                            for line in document["lines"]):
+            diagnostics.append({"id": candidate["id"], "rejected": "timeline_exceeds_audio"})
+            rejected["timeline_exceeds_audio"] += 1
+            continue
         score = _lrclib_match_score(candidate, metadata)
         # In-bounds timing is evidence; contradictory timing ranks below text-only data.
         timing_rank = 2 if check["status"] == "checked" else 0 if check["status"] == "rejected" else 1
+        if timing_rank == 2 and _has_complete_word_timings(document):
+            try:
+                _load_lyrics_module().validate_lyrics_file(document)
+            except ValueError:
+                timing_rank = 0
+            else:
+                timing_rank = 3
         exact_identity = (
             _normalize_text(_comparison_title(str(candidate.get("trackName") or ""), candidate.get("artistName")))
             == _normalize_text(track)
@@ -1730,11 +1758,12 @@ def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str,
         )
         diagnostics.append({"id": candidate["id"], "score": score, "timing": check,
                             "identity_match": "exact" if exact_identity else "similar"})
-        ranked.append((exact_identity, timing_rank, score, candidate, document))
-    ranked.sort(key=lambda item: (item[0], item[1], item[2], -abs(float(item[3].get("duration") or 0)
-                                                               - float(duration or 0)), -item[3]["id"]), reverse=True)
+        album_match = bool(album and _normalize_text(album) == _normalize_text(candidate.get("albumName")))
+        ranked.append((exact_identity, timing_rank, album_match, score, candidate, document))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3], -abs(float(item[4].get("duration") or 0)
+                                                               - float(duration or 0)), -item[4]["id"]), reverse=True)
     unique, seen = [], set()
-    for _, _, _, candidate, document in ranked:
+    for _, _, _, _, candidate, document in ranked:
         signature = tuple((tuple(references.normalized_units(line["text"])),
                            line.get("start_ms"), line.get("end_ms")) for line in document["lines"]
                           if line["text"].strip())
@@ -1857,6 +1886,22 @@ def _lyrics_document_from_record(
         document = None
         try:
             loaded = yaml.safe_load(raw_lyrics_file)
+            # YAML 1.1 reads unquoted song words such as "on" and "no" as booleans.
+            if isinstance(loaded, dict) and isinstance(loaded.get("lines"), list):
+                literal = yaml.load(raw_lyrics_file, Loader=yaml.BaseLoader)
+                for line, raw in zip(loaded["lines"], literal["lines"], strict=True):
+                    if not isinstance(line, dict):
+                        continue
+                    if "text" in raw:
+                        line["text"] = raw["text"]
+                    words = line.get("words")
+                    if not isinstance(words, list) or not all(isinstance(w, dict) for w in words):
+                        continue
+                    for i, word in enumerate(words):
+                        if "text" in raw["words"][i]:
+                            word["text"] = raw["words"][i]["text"]
+                        if "end_ms" not in word:
+                            word["end_ms"] = words[i + 1].get("start_ms") if i + 1 < len(words) else line.get("end_ms")
             if isinstance(loaded, dict):
                 document = loaded
         except yaml.YAMLError as error:
@@ -1962,6 +2007,14 @@ def _has_complete_word_timings(document: dict[str, Any]) -> bool:
     )
 
 
+def _provider_timing_quality(document):
+    """Keep positive sub-frame provider intervals; never shift a supplied onset for display."""
+    quality = _load_references_module().timing_quality(document, require_words=False)
+    if quality["issues"] and all(issue["reason"] == "sub_frame_word" for issue in quality["issues"]):
+        return {**quality, "status": "checked", "warnings": quality["issues"], "issues": []}
+    return quality
+
+
 def _native_timing_reference(
     document: dict[str, Any], metadata: dict[str, Any], record: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -1975,7 +2028,7 @@ def _native_timing_reference(
     document = {**document, "metadata": {**document["metadata"],
                                          "duration_ms": round(duration * 1000)},
                 "lines": [line for line in document["lines"] if line["text"].strip()]}
-    quality = _load_references_module().timing_quality(document, require_words=False)
+    quality = _provider_timing_quality(document)
     if quality["status"] != "checked":
         return None, {"status": "rejected", "reason": "invalid_or_missing_timeline", "quality": quality}
     record = record or {}

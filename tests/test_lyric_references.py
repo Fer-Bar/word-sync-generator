@@ -776,3 +776,34 @@ def test_saved_reference_keeps_section_headers(tmp_path):
         "original_text": text, "lines": refs.plain_lines(text),
     })
     assert refs.plain_lines((tmp_path / "reference.txt").read_text()) == refs.plain_lines(text)
+
+
+def test_rank_and_preserve_native_word_starts_over_line_only_and_out_of_bounds(preparation):
+    run, config, _ = preparation
+    speech = transcript('switch it on please stay near')
+    metadata = speech['song']
+    source = '''version: '1.0'
+lines:
+- text: switch it on
+  start_ms: 1100
+  end_ms: 2350
+  words: [{text: 'switch ', start_ms: 1100}, {text: 'it ', start_ms: 1550}, {text: on, start_ms: 2100}]
+- text: please stay near
+  start_ms: 2600
+  end_ms: 3900
+  words: [{text: 'please ', start_ms: 2600}, {text: 'stay ', start_ms: 3050}, {text: near, start_ms: 3600}]
+'''
+    base = {'trackName': 'Song', 'artistName': 'Artist', 'duration': 60}
+    records = [{**base, 'id': 1, 'syncedLyrics': '[00:01.00] switch it on'},
+               {**base, 'id': 2, 'lyricsfile': source.replace('end_ms: 3900', 'end_ms: 90000')},
+               {**base, 'id': 3, 'lyricsfile': source}]
+    with patch.object(job, '_lrclib_request', side_effect=lambda url: records if '/search?' in url else records[0]):
+        record = job._fetch_lrclib(metadata, config)
+    assert record['id'] == 3
+    assert {'id': 2, 'rejected': 'timeline_exceeds_audio'} in record['selection']['candidates']
+    with patch.object(job, '_transcribe', return_value=speech), patch.object(job, '_align_known_lyrics') as align:
+        lyrics, provenance = run(record)
+    align.assert_not_called()
+    assert provenance['word_timing'] == 'provided'
+    assert [w['start_ms'] for line in lyrics['lines'] for w in line['words']] == [1100, 1550, 2100, 2600, 3050, 3600]
+    assert lyrics['lines'][0]['words'][-1]['text'] == 'on'
