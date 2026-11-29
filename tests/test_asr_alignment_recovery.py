@@ -162,3 +162,40 @@ def test_preparation_retries_partial_anchors_and_discards_failed_candidates(samp
         assert align.call_args.kwargs["anchor_transcript"] == speech
     assert provenance["strategy"] == ("asr_window_ctc" if recovery_succeeds else "reference_text_asr_timing")
     assert lyrics["lines"][0]["start_ms"] == 1000
+
+
+def test_real_pause_confirmed_but_displaced_final_word_retried(sample, monkeypatch):
+    desired, speech, _, _, _ = sample
+    for word in speech['segments'][0]['words'][2:]:
+        word['start'] += 10
+        word['end'] += 10
+    good, _ = refs.apply_reference_text(job._transcript_to_lyrics(speech), desired)
+    before = copy.deepcopy(good)
+    align = Mock(return_value=({'lines': [before['lines'][0]]}, []))
+    monkeypatch.setattr(job, '_align_known_lyrics', align)
+    check = job._review_phrase_boundaries(good, speech, Path('vocals'), {}, None)
+    assert check[0]['status'] == 'confirmed_pause'
+    assert good == before
+    align.assert_not_called()
+    # Remove neighbouring lines so a later ending is structurally valid.
+    good['lines'] = good['lines'][:1]
+    good['lines'][0]['words'][-1].update(start_ms=32000, end_ms=32500)
+    good['lines'][0]['end_ms'] = 32500
+    check = job._review_phrase_boundaries(good, speech, Path('vocals'), {}, None)
+    assert check[0]['status'] == 'needs_review'  # The original long pause remains; do not substitute blindly.
+    align.assert_called_once()
+    assert good['lines'][0]['end_ms'] == 32500
+
+
+def test_numbered_album_text_preserves_repeats_and_rejects_ambiguous_trailing_track(tmp_path):
+    path = tmp_path / 'album.txt'
+    path.write_text('1. First song\nchorus\nchorus\n2. Another song title\nAnother song title\nAnother song title')
+    def resolve(title):
+        return refs.resolve_reference({'text_path': path}, {'track': title}, None,
+                                      record_to_document=Mock(), candidate_is_safe=Mock())
+
+    doc, report = resolve('First song')
+    assert [line['text'] for line in doc['lines']] == ['chorus', 'chorus']
+    assert report['source_line_range'] == [2, 3]
+    with pytest.raises(ValueError, match='Ambiguous numbered track'):
+        resolve('Unknown song')

@@ -460,7 +460,26 @@ def resolve_reference(
     if options.get("text_path"):
         path = Path(options["text_path"])
         text = path.read_text(encoding="utf-8-sig")
-        lines = plain_lines(text)
+        raw = text.splitlines()
+        headings = [(i, m[1]) for i, line in enumerate(raw)
+                    if (m := re.fullmatch(r"\s*\d{1,2}[.)]\s+(.+?)\s*", line))]
+        track = normalized_units(metadata.get("track") or metadata.get("title") or "")
+        matches = [i for i, title in headings if normalized_units(title) == track]
+        selected = text
+        if len(matches) == 1:
+            first = matches[0] + 1
+            stop = next((i for i, _ in headings if i >= first), len(raw))
+            selected = "\n".join(raw[first:stop])
+            evidence["source_line_range"] = [first + 1, stop]
+        elif headings:
+            if len(matches) > 1 or any(
+                len(units) >= 3 and sum(normalized_units(lyric)[-len(units):] == units for lyric in raw[i + 1:]) >= 2
+                for i, title in headings if (units := normalized_units(title))
+            ):
+                raise ValueError(f"Ambiguous numbered track section in {path.name}; provide the target track only")
+            # A numbered lyric is not necessarily an album heading. Never silently truncate it.
+            evidence["possible_track_headings"] = [{"line": i + 1, "title": title} for i, title in headings]
+        lines = plain_lines(selected)
         if not lines:
             raise ValueError("Lyrics TXT contains no lyric lines")
         evidence.update(source="txt", filename=path.name, original_text=text, lines=lines)

@@ -253,3 +253,9 @@ Código propio: [Apache-2.0](LICENSE). El modelo CTC predeterminado tiene licenc
 **CC-BY-NC-4.0**: revisa sus condiciones antes de usarlo comercialmente.
 Demucs, faster-whisper, yt-dlp, Braccato, FFmpeg, las fuentes y otras dependencias mantienen
 sus condiciones. [Atribuciones y licencias de terceros](THIRD_PARTY_NOTICES.md).
+
+### Phrase timing review
+
+Preparation records suspicious within-phrase pauses (at least five seconds in the same vocal channel) and displaced final words in `lyrics_validation.json` under `phrase_boundaries`. A pause alone does not invalidate the lyrics. When an independent transcription bounds the full phrase, preparation can retry just that vocal excerpt; unverified cases remain marked for review. A sustained final vowel alone does not trigger a retry.
+
+For explicit TXT input with numbered album sections, use the track title from the corresponding heading. The reference report preserves the original text and selected line range. If the file appears to include a different track and the requested section cannot be identified, supply a single-track TXT.

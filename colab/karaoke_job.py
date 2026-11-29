@@ -907,6 +907,14 @@ def _prepare_lyrics(
                 ],
             )
 
+    phrase_checks = _review_phrase_boundaries(lyrics, transcript, vocals_path, config, alignment_context)
+    if phrase_checks:
+        validation["phrase_boundaries"] = phrase_checks
+    uncertain = any(item["status"] == "needs_review" for item in phrase_checks)
+    if evidence.get("possible_track_headings"):
+        validation["possible_track_headings"] = evidence["possible_track_headings"]
+        uncertain = True
+    validation["needs_review"] |= uncertain
     boundary_check = _check_vocal_boundaries(vocals_path, lyrics["lines"])
     if evidence.get("recording_presence"):
         validation["recording_presence"] = evidence["recording_presence"]
@@ -922,6 +930,9 @@ def _prepare_lyrics(
         output_validation = references.compare_reference(lyrics["lines"], transcript)
         output_validation["needs_review"] |= validation["needs_review"]
         validation.update(output_validation, line_basis="output")
+        for item in phrase_checks:
+            if item["status"] == "needs_review":
+                validation["lines"][item["line_index"]]["needs_review"] = True
         for line, diagnostic in zip(lyrics["lines"], validation["lines"], strict=True):
             if "anchor" in diagnostic:
                 drift = abs(line["start_ms"] - diagnostic["anchor"]["start_ms"])
@@ -939,6 +950,7 @@ def _prepare_lyrics(
     validation["timing_quality"] = quality
     validation["acoustic_verification"] = (
         "failed" if quality["status"] != "checked" else
+        "needs_review" if uncertain else
         "estimated" if provenance.get("word_timing") == "estimated" else
         "asr_anchored" if provenance.get("asr_anchor_words") else
         "passed" if provenance.get("asr_anchor_check", {}).get("status") == "checked" else
@@ -980,6 +992,74 @@ def _prepare_lyrics(
         "lrclib_id": record.get("id") if record else None,
         "words": words,
     }
+
+
+def _review_phrase_boundaries(lyrics, transcript, vocals_path, config, context):
+    """Recheck isolated suspect phrases without shifting their neighbours or vocal layers."""
+    if not transcript:
+        return []
+    refs = _load_references_module()
+    lines = lyrics["lines"]
+    diagnostics = refs.compare_reference(lines, transcript)["lines"]
+    observed = [w for segment in transcript["segments"] for w in segment.get("words", [])]
+    report = []
+    for i, (line, diagnostic) in enumerate(zip(lines, diagnostics, strict=True)):
+        words = line.get("words", [])
+        previous = {}
+        gaps = []
+        for word in words:
+            channel = (word.get("agent", line.get("agent")), word.get("isBackground", line.get("isBackground")))
+            if channel in previous and word["start_ms"] - previous[channel] >= 5000:
+                gaps.append([previous[channel], word["start_ms"]])
+            previous[channel] = word["end_ms"]
+        anchor = diagnostic.get("anchor")
+        # A sustained final vowel can outlast ASR. Only a misplaced onset corroborates end drift.
+        late = anchor and words and words[-1]["start_ms"] > anchor["end_ms"] + 3000
+        if not gaps and not late:
+            continue
+        item = {"line_index": i, "start_ms": line["start_ms"], "end_ms": line["end_ms"],
+                "gaps_ms": gaps, "status": "needs_review"}
+        report.append(item)
+        if not anchor or not words or len(previous) != 1 or line.get("isBackground"):
+            continue
+        item["asr_end_ms"] = anchor["end_ms"]
+        if not late and abs(line["end_ms"] - anchor["end_ms"]) < 1500:
+            inside = [w for w in observed if w["start"] * 1000 >= anchor["start_ms"] - 1
+                      and w["end"] * 1000 <= anchor["end_ms"] + 1]
+            if len(inside) == len(words) and all(
+                refs.normalized_units(w["text"]) == refs.normalized_units(a["text"])
+                and abs(w["start_ms"] - 1000 * a["start"]) < 1500
+                and abs(w["end_ms"] - 1000 * a["end"]) < 1500 for w, a in zip(words, inside, strict=True)
+            ):
+                item["status"] = "confirmed_pause"
+            continue
+        window = {**line, **anchor}
+        window.pop("words", None)
+        if any(w.get("isBackground") or w.get("agent") != words[0].get("agent") for w in words):
+            continue
+        try:
+            aligned, _ = _align_known_lyrics(vocals_path, {**lyrics, "lines": [window]}, config,
+                                             recovery_only=True, context=context, window_padding=(0.35, 0.35))
+            new, = aligned["lines"]
+            if ([w["text"].strip() for w in new["words"]] != [w["text"].strip() for w in words]
+                    or abs(new["end_ms"] - anchor["end_ms"]) > 2500
+                    or abs(new["start_ms"] - anchor["start_ms"]) > 2500
+                    or abs(new["end_ms"] - anchor["end_ms"]) >= abs(line["end_ms"] - anchor["end_ms"])):
+                continue
+            replacement = {**line, "start_ms": new["start_ms"], "end_ms": new["end_ms"], "words": [
+                {**old, "start_ms": w["start_ms"], "end_ms": w["end_ms"], "confidence": w["confidence"]}
+                for old, w in zip(words, new["words"], strict=True)]}
+            candidate = {**lyrics, "lines": [*lines[:i], replacement, *lines[i + 1:]]}
+            _load_lyrics_module().validate_lyrics_file(candidate)
+            if refs.timing_quality({**candidate, "lines": [replacement]})["status"] != "checked":
+                continue
+            if any(b["start_ms"] - a["end_ms"] >= 5000 for a, b in zip(new["words"], new["words"][1:], strict=False)):
+                continue
+            lines[i] = replacement
+            item.update(status="realigned", corrected_end_ms=new["end_ms"])
+        except (RuntimeError, ValueError, ImportError) as error:
+            item["reason"] = str(error)
+    return report
 
 
 def _verify_alignment_anchors(lyrics, document, validation, provenance):
@@ -2363,6 +2443,7 @@ def _align_known_lyrics(
     anchor_validation: dict[str, Any] | None = None,
     anchor_transcript: dict[str, Any] | None = None,
     separate_backgrounds: bool = False,
+    window_padding: tuple[float, float] = (1.5, 2.0),
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     from ctc_forced_aligner import (
         generate_emissions,
@@ -2469,8 +2550,8 @@ def _align_known_lyrics(
                         if last_raw.get("end_ms") is not None
                         else float(last_raw.get("start_ms", 0)) / 1000.0 + 4.0
                     )
-                    clip_start_sec = max(0.0, sec_start_ref - 1.5)
-                    clip_end_sec = min(audio_duration_sec, sec_end_ref + 2.0)
+                    clip_start_sec = max(0.0, sec_start_ref - window_padding[0])
+                    clip_end_sec = min(audio_duration_sec, sec_end_ref + window_padding[1])
                     if clip_end_sec <= clip_start_sec:
                         clip_end_sec = min(audio_duration_sec, clip_start_sec + 5.0)
 
