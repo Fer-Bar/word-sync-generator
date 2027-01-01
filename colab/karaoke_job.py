@@ -679,7 +679,7 @@ class LyricsProviderUnavailable(RuntimeError):
 
 def _prepare_reference(metadata, config, record):
     options = config.get("lyrics", {})
-    attempt = None
+    attempts = []
     if not options.get("disable_lrclib") and not options.get("text_path") and options.get("lrclib_id") is None:
         try:
             record = _fetch_lrclib(metadata, config)
@@ -687,17 +687,132 @@ def _prepare_reference(metadata, config, record):
         except LyricsProviderUnavailable as error:
             attempt = {"source": "lrclib", "status": "unavailable", "error": str(error)}
             record = None
-            _event(f"LRCLIB: servicio no disponible ({error}); se intentará Genius.")
+            _event(f"LRCLIB: servicio no disponible ({error}); se intentarán Better Lyrics y Genius.")
+        attempt["query"] = {"title": metadata.get("track") or metadata.get("title"),
+                            "artist": metadata.get("artist"), "duration": metadata.get("duration")}
+        record, timed_attempt = _prefer_word_timed_reference(metadata, config, record)
+        attempts = [attempt, timed_attempt]
     document, evidence = _resolve_reference(metadata, config, record)
     if document is None:
         _event("No usable lyric reference. Using speech transcription.")
     else:
-        _event(f"Lyrics found: {evidence['source'].upper()} · {len(document['lines'])} lines")
-    if attempt is not None:
-        attempt["query"] = {"title": metadata.get("track") or metadata.get("title"),
-                            "artist": metadata.get("artist"), "duration": metadata.get("duration")}
-        evidence.setdefault("attempts", []).insert(0, attempt)
+        label = REFERENCE_PROVIDER_LABELS.get(evidence["source"], evidence["source"].upper())
+        _event(f"Lyrics found: {label} · {len(document['lines'])} lines")
+    evidence.setdefault("attempts", [])[:0] = attempts
     return record, (document, evidence)
+
+
+REFERENCE_PROVIDER_LABELS = {"lrclib": "LRCLIB", "betterlyrics": "Better Lyrics"}
+# Providers whose word timings may be kept as final output once independent ASR confirms them.
+TIMED_REFERENCE_SOURCES = {"lrclib", "betterlyrics"}
+
+
+def _load_better_lyrics_module() -> Any:
+    """Use the uploaded provider client in CLI bundles and the installed one in the wheel."""
+    uploaded = WORK_DIR / "inputs" / "karaoke_better_lyrics.py"
+    if uploaded.is_file():
+        spec = importlib.util.spec_from_file_location("karaoke_better_lyrics", uploaded)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Unable to load the uploaded Better Lyrics client")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    from karaoke_app import better_lyrics as module
+
+    return module
+
+
+def _prefer_word_timed_reference(metadata, config, lrclib_record):
+    """Prefer cached Better Lyrics word timings; keep LRCLIB when it conflicts or only matches lines.
+
+    The TTML response carries no catalog identity, so the same metadata, duration and timeline
+    checks as LRCLIB apply, and its text must agree with LRCLIB's when both exist.
+    """
+    try:
+        provider = _load_better_lyrics_module()
+    except (ImportError, RuntimeError) as error:
+        return lrclib_record, {"source": "betterlyrics", "status": "unavailable", "error": str(error)}
+    artist = metadata.get("artist")
+    track = _comparison_title(str(metadata.get("track") or metadata.get("title") or ""), artist)
+    duration = metadata.get("duration")
+
+    def accept(candidate):
+        reason = _lrclib_candidate_rejection(candidate, track=track, artist=artist, duration=duration)
+        if reason:
+            return reason
+        document = _lyrics_document_from_record(candidate, metadata, config)
+        if duration and any(line["end_ms"] > float(duration) * 1000 + 80 for line in document["lines"]):
+            return "timeline_exceeds_audio"
+        if _provider_timing_quality(document)["status"] != "checked":
+            return "invalid_timing"
+        if candidate["sync"] == "word":
+            try:
+                _load_lyrics_module().validate_lyrics_file(document)
+            except ValueError:
+                return "invalid_word_timings"
+        return None
+
+    editions = (lrclib_record or {}).get("editions") or ([lrclib_record] if lrclib_record else [])
+    try:
+        record, report = provider.fetch_reference(metadata, editions, accept=accept)
+    except Exception as error:
+        # An optional provider must never cost the audio already separated for this run.
+        LOGGER.debug("Better Lyrics lookup failed: %s", error)
+        failure = f"{type(error).__name__}: {error}"
+        return lrclib_record, {"source": "betterlyrics", "status": "failed", "error": failure}
+    attempt = {"source": "betterlyrics", **report}
+    if record is None:
+        if report["attempts"]:
+            _event(f"Better Lyrics: sin letra sincronizada en caché ({len(report['attempts'])} consultas).")
+        return lrclib_record, attempt
+    agreement, missing_lines = _reference_agreement(record, lrclib_record, metadata, config)
+    attempt.update(sync=record["sync"], text_agreement=agreement)
+    if lrclib_record is not None and record["sync"] != "word":
+        attempt["decision"] = "lrclib_kept_equivalent_line_timing"
+        return lrclib_record, attempt
+    if agreement is not None and agreement < 0.5:
+        attempt["decision"] = "lrclib_kept_text_conflict"
+        _event(f"Better Lyrics: la letra no coincide con LRCLIB (coincidencia {agreement:.0%}); se conserva LRCLIB.")
+        return lrclib_record, attempt
+    if missing_lines:
+        attempt["decision"] = "lrclib_kept_partial_ttml"
+        _event("Better Lyrics: faltan líneas de la referencia; se conserva LRCLIB.")
+        return lrclib_record, attempt
+    alternatives = [lrclib_record, *lrclib_record.get("alignment_alternatives", [])] if lrclib_record else []
+    record["alignment_alternatives"] = [
+        {key: value for key, value in alternative.items() if key not in {"alignment_alternatives", "editions"}}
+        for alternative in alternatives[:2]
+    ]
+    record["selection"] = {"method": "word_timed_reference_first", "text_agreement": agreement,
+                           "lrclib_selection": (lrclib_record or {}).get("selection")}
+    attempt["decision"] = "selected"
+    _event(f"Better Lyrics: letra sincronizada por {'palabra' if record['sync'] == 'word' else 'línea'} "
+           f"({len(record['document']['lines'])} líneas); se comprobará contra el audio.")
+    return record, attempt
+
+
+def _reference_agreement(record, other, metadata, config):
+    """Measure identity separately from coverage: a short excerpt can match perfectly."""
+    if other is None:
+        return None, False
+    other_document, evidence = _resolve_reference(metadata, config, other)
+    if other_document is None:
+        return None, False
+    references = _load_references_module()
+    first = [unit for line in record["document"]["lines"] for unit in references.normalized_units(line["text"])]
+    second = [unit for line in other_document["lines"] for unit in references.normalized_units(line["text"])]
+    blocks = SequenceMatcher(None, first, second, autojunk=False).get_matching_blocks()
+    matched = {i for block in blocks for i in range(block.b, block.b + block.size)}
+    agreement = round(len(matched) / max(1, min(len(first), len(second))), 4)
+    # Plain and synced lyrics can group the same normalized words into different lines.
+    for lines in (other_document["lines"], evidence.get("structure_lines", [])):
+        offset = 0
+        for line in lines:
+            size = len(references.normalized_units(line["text"]))
+            if size and matched.isdisjoint(range(offset, offset + size)):
+                return agreement, True
+            offset += size
+    return agreement, False
 
 
 def _resolve_reference(metadata, config, record):
@@ -729,7 +844,8 @@ def _prepare_lyrics(
         evidence["provided_timing_check"] = timing_check
         if timing_reference is not None:
             document = timing_reference
-            _event("Using LRCLIB lyrics as a reference; aligning word timings to the source audio")
+            label = REFERENCE_PROVIDER_LABELS.get(evidence.get("source"), "provider")
+            _event(f"Using {label} lyrics as a reference; aligning word timings to the source audio")
         else:
             _event(f"Rebuilding word timings from audio: {timing_check['reason']}")
     alignment_context = AlignmentContext(vocals_path)
@@ -764,8 +880,14 @@ def _prepare_lyrics(
         _save_lyrics_evidence(artifacts_dir, "lyrics_reference.json", evidence)
         _save_lyrics_evidence(artifacts_dir, "lyrics_validation.json", validation)
 
+    fallback_reason = "lrclib_disabled" if config.get("lyrics", {}).get("disable_lrclib") else "no_safe_reference"
+    if evidence.get("possibly_incomplete") and evidence.get("source") == "betterlyrics":
+        # Realigning the excerpt with CTC would still discard the missing text.
+        fallback_reason = "incomplete_betterlyrics"
+        document = None
+        _event("Better Lyrics: la referencia parece incompleta; se conserva la transcripción para revisión.")
     native = False
-    if document is not None and evidence.get("source") == "lrclib" and timing_reference is not None:
+    if document is not None and evidence.get("source") in TIMED_REFERENCE_SOURCES and timing_reference is not None:
         if _has_complete_word_timings(timing_reference):
             check = references.alignment_anchor_check(timing_reference, document["lines"], validation)
             close = sum(
@@ -780,7 +902,6 @@ def _prepare_lyrics(
         if not document["lines"]:
             document = None
 
-    fallback_reason = "lrclib_disabled" if config.get("lyrics", {}).get("disable_lrclib") else "no_safe_reference"
     provenance: dict[str, Any] = {}
     lyrics = None
     acoustic_candidates = []
@@ -788,7 +909,7 @@ def _prepare_lyrics(
     if native:
         lyrics = timing_reference
         grouping = {"estimated_words": 0}
-        provenance.update(strategy="native_word_sync", engine="lrclib", word_timing="provided")
+        provenance.update(strategy="native_word_sync", engine=evidence["source"], word_timing="provided")
     elif document is not None:
         candidates = [(record, document, evidence)]
         for alternative in (record or {}).get("alignment_alternatives", []):
@@ -831,6 +952,7 @@ def _prepare_lyrics(
                         provenance=candidate_provenance, context=alignment_context, **options)
                     _save_lyrics_evidence(artifacts_dir, f"alignment_candidate_{len(attempts) + 1:02d}.json",
                                           {"mode": mode, "lrclib_id": (candidate_record or {}).get("id"),
+                                           "provider": (candidate_record or {}).get("provider", "lrclib"),
                                            "lyrics": candidate_lyrics})
                     acoustic_candidates.append(candidate_lyrics)
                     _verify_alignment_anchors(candidate_lyrics, candidate_document, candidate_validation,
@@ -847,11 +969,13 @@ def _prepare_lyrics(
                     grouping = candidate_grouping
                     provenance = {**candidate_provenance, "engine": "ctc-forced-aligner", "word_timing": "generated",
                                   "model": CTC_ALIGNER_MODEL, "model_revision": CTC_ALIGNER_MODEL_REVISION}
-                    attempts.append({"lrclib_id": (record or {}).get("id"), "mode": mode, "status": "accepted"})
+                    attempts.append({"lrclib_id": (record or {}).get("id"), "mode": mode, "status": "accepted",
+                                     "provider": (record or {}).get("provider", "lrclib")})
                     break
                 except (AssertionError, KeyError, RuntimeError, ValueError) as error:
                     fallback_reason = str(error)
                     attempts.append({"lrclib_id": (candidate_record or {}).get("id"), "mode": mode,
+                                     "provider": (candidate_record or {}).get("provider", "lrclib"),
                                      "status": "rejected", "reason": str(error)})
                     LOGGER.debug("Acoustic attempt %s rejected: %s", mode, error)
             if lyrics is not None:
@@ -994,7 +1118,7 @@ def _prepare_lyrics(
     return lyrics, {
         **provenance,
         "language": lyrics["metadata"].get("language"),
-        "text_source": evidence["source"],
+        "text_source": "whisper" if fallback_reason == "incomplete_betterlyrics" else evidence["source"],
         "reference_source": evidence["source"],
         "grouping": evidence.get("grouping"),
         "needs_review": validation["needs_review"],
@@ -1245,11 +1369,14 @@ def _trim_quiet_word_tails(lines: list[dict[str, Any]], rms: Any) -> dict[str, A
 def _save_lyrics_evidence(directory: Path | None, filename: str, value: dict[str, Any]) -> None:
     if directory is not None:
         if filename == "lyrics_reference.json":
-            if value.get("lrclib_record"):
-                (directory / "lrclib_record.json").write_text(
-                    json.dumps(value["lrclib_record"], ensure_ascii=False, indent=2), encoding="utf-8",
-                )
-                value = {**value, "reference_record_file": "lrclib_record.json"}
+            for key, record_file in (("lrclib_record", "lrclib_record.json"),
+                                     ("provider_record", "betterlyrics_record.json")):
+                if value.get(key):
+                    # Keep the provider response as received, including TTML, for later audits.
+                    (directory / record_file).write_text(
+                        json.dumps(value[key], ensure_ascii=False, indent=2), encoding="utf-8",
+                    )
+                    value = {**value, "reference_record_file": record_file}
             lines = (
                 value.get("alternative_lines")
                 if value.get("selected_variant") == "plain_confirmed_by_asr"
@@ -1266,7 +1393,7 @@ def _save_lyrics_evidence(directory: Path | None, filename: str, value: dict[str
                 value = {
                     key: item
                     for key, item in value.items()
-                    if key not in {"lines", "structure_lines", "original_text", "lrclib_record"}
+                    if key not in {"lines", "structure_lines", "original_text", "lrclib_record", "provider_record"}
                 }
                 value.update(reference_text_file="reference.txt", line_count=len(lines))
         (directory / filename).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1552,6 +1679,11 @@ def _lrclib_match_score(
     return total
 
 
+def _lrclib_reference(record):
+    """Keep provider identity and fallback candidates under local control."""
+    return {key: value for key, value in record.items() if key not in {"provider", "alignment_alternatives"}}
+
+
 def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | None:
     forced_id = config.get("lyrics", {}).get("lrclib_id")
     if forced_id is not None:
@@ -1564,7 +1696,7 @@ def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str,
         if not _usable_lrclib_record(value):
             raise RuntimeError(f"LRCLIB id {forced_id} does not contain usable lyrics")
         LOGGER.debug("Using requested LRCLIB id %s: %s", value.get("id"), value.get("trackName"))
-        return value
+        return _lrclib_reference(value)
 
     artist = metadata.get("artist")
     track = _comparison_title(str(metadata.get("track") or metadata["title"]), artist)
@@ -1768,7 +1900,7 @@ def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str,
                            line.get("start_ms"), line.get("end_ms")) for line in document["lines"]
                           if line["text"].strip())
         if signature not in seen:
-            unique.append(candidate)
+            unique.append(_lrclib_reference(candidate))
             seen.add(signature)
     _event(f"LRCLIB: {len(candidates_by_id)} candidatos únicos; {len(unique)} referencias compatibles distintas. "
            f"Descartes: {dict(rejected) or 'ninguno'}.")
@@ -1779,11 +1911,59 @@ def _fetch_lrclib(metadata: dict[str, Any], config: dict[str, Any]) -> dict[str,
     selected["selection"] = {"method": "ranked_identity_and_timeline", "candidates": diagnostics,
                              "distinct_references": len(unique)}
     selected["alignment_alternatives"] = unique[1:3]
+    selected["editions"] = _catalog_editions([candidate for *_, candidate, _ in ranked], artist=artist,
+                                             duration=duration)
     _event(f"LRCLIB: seleccionado id={selected['id']}, título={selected.get('trackName')!r}, "
            f"artista={selected.get('artistName')!r}, duración={selected.get('duration')}s.")
     LOGGER.debug("LRCLIB selected id=%s after comparing %d candidates (%d distinct)",
                  selected["id"], len(diagnostics), len(unique))
     return selected
+
+
+# Names of playlists and compilations that community catalogs attach to one-off uploads.
+COLLECTION_ALBUM = re.compile(
+    r"\b(videos?|vevo|(?:greatest|top|pop|summer|best)\s+hits|hits\s+(?:\d{4}|of|vol)|top\s+\d+|now\s+that'?s|"
+    r"now\s+\d+|playlist|mix|essentials|best\s+of|charts?|collection|compilation|vol\.?\s*\d+|karaoke|tribute)\b",
+    re.IGNORECASE)
+
+
+def _catalog_editions(
+    candidates: list[dict[str, Any]], *, artist: str | None = None, duration: float | None = None, limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Album names of compatible candidates, the likeliest streaming listing first.
+
+    Community catalogs repeat the canonical album across uploads, with case and "- Single"
+    variations, while one-off entries name playlists, compilations or the artist. Variants are
+    merged; names that look like collections or match the artist, and editions whose length
+    differs from the audio, are ranked last.
+    """
+    editions: dict[str, dict[str, Any]] = {}
+    artist_key = _normalize_text(_primary_artist(artist) or "")
+    for rank, candidate in enumerate(candidates):
+        album = re.sub(r"[\x00-\x1f]+", "", str(candidate.get("albumName") or "")).strip()
+        album = re.sub(r"\s+-\s+(single|ep)$", "", album, flags=re.IGNORECASE)
+        key = _normalize_text(album.replace("'", "").replace("’", ""))
+        if not key or key in {"null", "none", "unknown"}:
+            continue
+        entry = editions.setdefault(key, {"spellings": Counter(), "duration": candidate.get("duration"),
+                                          "count": 0, "rank": rank})
+        entry["count"] += 1
+        entry["spellings"][album] += 1
+        # The cache key keeps apostrophes and accents, so query the spelling most catalogs use.
+        entry["albumName"] = entry["spellings"].most_common(1)[0][0]
+        try:
+            entry["length_matches"] = entry.get("length_matches") or bool(
+                duration and abs(float(candidate.get("duration")) - float(duration)) <= 2)
+        except (TypeError, ValueError):
+            pass
+
+    def order(entry):
+        name = _normalize_text(entry["albumName"])
+        unlikely = bool(COLLECTION_ALBUM.search(entry["albumName"])) or bool(artist_key and artist_key in name)
+        return unlikely, not entry.get("length_matches", not duration), -entry["count"], entry["rank"]
+
+    ordered = sorted(editions.values(), key=order)
+    return [{"albumName": entry["albumName"], "duration": entry["duration"]} for entry in ordered[:limit]]
 
 
 def _lrclib_candidate_summaries(results: list[Any]) -> list[dict[str, Any]]:
@@ -1880,6 +2060,20 @@ def _lyrics_document_from_record(
     sanitize = getattr(references, "sanitize_text", lambda s: s)
     requested_language = config.get("language", "auto")
     language = requested_language if requested_language != "auto" else metadata.get("language")
+
+    converted = record.get("document")
+    if isinstance(converted, dict) and isinstance(converted.get("lines"), list) and converted["lines"]:
+        # Providers such as Better Lyrics arrive already converted to LyricsFile lines.
+        document = json.loads(json.dumps(converted))
+        for line in document["lines"]:
+            line["text"] = sanitize(line["text"])
+            for word in line.get("words") or []:
+                word["text"] = sanitize(word["text"])
+        document["metadata"] = {**document.get("metadata", {}), "title": record.get("trackName") or metadata["title"],
+                                "duration_ms": round(float(metadata["duration"]) * 1000)}
+        if language:
+            document["metadata"].setdefault("language", language)
+        return document
 
     raw_lyrics_file = record.get("lyricsfile") or record.get("lyricsFile")
     if isinstance(raw_lyrics_file, str) and raw_lyrics_file.strip():

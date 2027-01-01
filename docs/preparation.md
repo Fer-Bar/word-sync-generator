@@ -8,9 +8,42 @@ La preparación separa voces e instrumental con Demucs y genera letras con tiemp
 El texto sigue este orden de prioridad:
 
 1. TXT explícito mediante `--lyrics-text`.
-2. LRCLIB, con selección automática o `--lrclib-id`.
-3. Genius si no hay una referencia utilizable de LRCLIB.
-4. Whisper cuando no hay referencia o se utiliza `--no-lrclib`.
+2. Better Lyrics, cuando su caché pública tiene la letra sincronizada por palabra de la canción.
+3. LRCLIB, con selección automática o `--lrclib-id`.
+4. Genius si no hay una referencia utilizable de LRCLIB ni de Better Lyrics.
+5. Whisper cuando no hay referencia o se utiliza `--no-lrclib`.
+
+### Better Lyrics: tiempos por sílaba
+
+La [API pública de Better Lyrics](https://docs.betterlyrics.org/) devuelve letras en TTML con un
+tiempo por sílaba, del mismo tipo que las de Apple Music, incluidos los cantantes (`agent`) y
+las voces de fondo. Sin clave solo entrega canciones ya guardadas en su caché, cuya clave es el
+título, artista, álbum y duración que ve la extensión en YouTube Music. Por eso se prueban, como
+mucho, cinco combinaciones: el álbum del origen, los álbumes más repetidos en LRCLIB, el sencillo
+con el nombre de la canción y ningún álbum. Siempre se usa la duración del audio.
+
+La respuesta no identifica la grabación, así que se aplican las mismas pruebas que a LRCLIB:
+título, artista, duración compatible y ninguna línea fuera del audio. Además, su texto debe
+coincidir con el de LRCLIB cuando existen ambos: se mide qué parte del texto más corto aparece
+en orden en el otro. En 26 canciones, la misma canción dio al menos 0,88 y 650 pares de canciones
+distintas como mucho 0,17; el umbral es 0,5. Si no coincide, si alguna línea de LRCLIB no tiene
+ninguna palabra coincidente en orden o si Better Lyrics solo tiene tiempos por línea, se conserva
+LRCLIB. Un fragmento puede tener una coincidencia del 100 % y aun así omitir versos.
+
+Si la comparación con Whisper indica que la letra de Better Lyrics está incompleta, se usa la
+transcripción y se marca para revisión (`incomplete_betterlyrics`). La respuesta de cada proveedor
+se guarda con un nombre fijo: `lrclib_record.json` o `betterlyrics_record.json`.
+
+Los tiempos se mantienen como resultado final solo si Whisper los confirma en la grabación, igual
+que los tiempos por palabra de LRCLIB. Si no, el texto y la estructura de Better Lyrics se alinean
+con CTC. La conversión no mueve ningún inicio: solo acorta un final que invade el inicio siguiente
+del mismo cantante y, si dos líneas de un mismo `agent` suenan a la vez, la segunda pasa a un carril
+numerado (`v2000.2`). `betterlyrics_record.json` guarda la respuesta TTML original y las
+consultas quedan en `lyrics_reference.json`.
+
+`--no-lrclib` desactiva también Better Lyrics. `--lrclib-id` y `--lyrics-text` fuerzan su
+referencia y no consultan Better Lyrics. Si la API responde 429 (su límite es por IP) o no
+está disponible, la preparación continúa con LRCLIB.
 
 ```bash
 uv run karaoke source ./cancion.flac --title "Mi canción" --artist "Artista" \

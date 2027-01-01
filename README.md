@@ -83,8 +83,14 @@ entorno aislado al preparar o renderizar.
 Las rutas `/content/...` de los logs pertenecen a Colab; los resultados se descargan
 a `outputs/` en tu máquina (o al directorio elegido con `--output-dir`).
 
-**La preparación contrasta la letra con la grabación.** Entre referencias de la misma
-identidad se prefiere la que trae tiempos válidos por palabra a un LRC por línea.
+**La preparación contrasta la letra con la grabación.** Además de LRCLIB, consulta la caché
+pública de [Better Lyrics](https://better-lyrics.boidu.dev/): letras sincronizadas por sílaba,
+con cantantes y voces de fondo, del mismo tipo que las de Apple Music. Tienen prioridad cuando su
+texto coincide con LRCLIB y no omite líneas completas. Si Whisper detecta que falta una parte
+sustancial de la letra, se conserva la transcripción para revisión. En los demás casos, se mantienen
+los tiempos que Whisper confirma en la grabación o se alinea el texto con CTC.
+[Cómo se elige](docs/preparation.md#better-lyrics-tiempos-por-sílaba).
+Entre referencias de la misma identidad se prefiere la que trae tiempos válidos por palabra a un LRC por línea.
 Se descartan los registros automáticos cuya letra termina fuera del audio. Cuando la edición
 y la duración son compatibles y la transcripción aporta anclas suficientes sin desfase grave,
 se conservan los tiempos por palabra de LRCLIB (`word_timing: provided`). Si solo hay inicios,

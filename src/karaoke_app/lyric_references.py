@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 LOGGER = logging.getLogger(__name__)
+REFERENCE_PROVIDER_LABELS = {"lrclib": "LRCLIB", "betterlyrics": "Better Lyrics"}
 
 
 def _reference_event(message: str) -> None:
@@ -450,7 +451,7 @@ def resolve_reference(
     candidate_is_safe: Callable[..., bool],
     fetch_genius: Callable[..., dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Resolve explicit TXT, LRCLIB, then Genius; keep failures and source evidence."""
+    """Resolve explicit TXT, a catalog record (LRCLIB or Better Lyrics), then Genius; keep the evidence."""
     evidence: dict[str, Any] = {"attempts": []}
     if options.get("disable_lrclib"):
         _reference_event("Referencias desactivadas: se usará Whisper.")
@@ -486,12 +487,14 @@ def resolve_reference(
         _reference_event(f"Referencia TXT: {path.name} · {len(lines)} líneas; no se consultan LRCLIB/Genius.")
         return {"version": "1.0", "metadata": dict(metadata), "lines": lines}, evidence
     if record:
-        LOGGER.debug("Resolving LRCLIB record: id=%r track=%r artist=%r", record.get("id"),
+        provider = record.get("provider") or "lrclib"
+        label = REFERENCE_PROVIDER_LABELS.get(provider, provider)
+        LOGGER.debug("Resolving %s record: id=%r track=%r artist=%r", label, record.get("id"),
                     record.get("trackName"), record.get("artistName"))
-        evidence["lrclib_record"] = record
+        evidence["lrclib_record" if provider == "lrclib" else "provider_record"] = record
         try:
             document = record_to_document()
-            evidence.update(source="lrclib", id=record.get("id"), lines=copy.deepcopy(document["lines"]))
+            evidence.update(source=provider, id=record.get("id"), lines=copy.deepcopy(document["lines"]))
             native_words = any(line.get("words") for line in document["lines"])
             if native_words:
                 evidence["selected_variant"] = "lyricsfile_authoritative"
@@ -510,12 +513,13 @@ def resolve_reference(
                     if not native_words:
                         document["lines"] = desired
                         evidence["lines"] = copy.deepcopy(desired)
-            _reference_event(f"LRCLIB: referencia disponible, id={record.get('id')} · {len(document['lines'])} líneas.")
+            identifier = f", id={record['id']}" if record.get("id") is not None else ""
+            _reference_event(f"{label}: referencia disponible{identifier} · {len(document['lines'])} líneas.")
             return document, evidence
         except (ValueError, KeyError, TypeError) as error:
-            LOGGER.debug("LRCLIB record %r could not be converted to lyrics: %s", record.get("id"), error)
-            _reference_event(f"LRCLIB: referencia id={record.get('id')} inválida; se intentará Genius.")
-            evidence["attempts"].append({"source": "lrclib", "error": str(error)})
+            LOGGER.debug("%s record %r could not be converted to lyrics: %s", label, record.get("id"), error)
+            _reference_event(f"{label}: referencia inválida; se intentará Genius.")
+            evidence["attempts"].append({"source": provider, "error": str(error)})
     if options.get("genius_reference_path"):
         try:
             reference = cached_genius_reference(
@@ -559,8 +563,9 @@ def resolve_reference(
         else:
             _reference_event(f"Genius: consulta fallida ({failure['reason']}): {failure['error']}")
     evidence["source"] = "whisper"
-    LOGGER.debug("No usable LRCLIB or Genius reference; using Whisper")
-    _reference_event("Sin referencia utilizable de LRCLIB/Genius: Whisper transcribirá y agrupará las líneas.")
+    LOGGER.debug("No usable catalog or Genius reference; using Whisper")
+    _reference_event(
+        "Sin referencia utilizable de LRCLIB/Better Lyrics/Genius: Whisper transcribirá y agrupará las líneas.")
     return None, evidence
 
 
