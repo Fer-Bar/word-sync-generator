@@ -108,7 +108,8 @@ class ProgressHandler(logging.Handler):
             return
         if kind != "stage" or not isinstance(event.get("label"), str):
             return
-        key = str(event.get("id", event["label"]))
+        stage = str(event.get("id", event["label"]))
+        key = stage_key(event)
         label = event["label"]
         total, completed = event.get("total"), event.get("completed", 0)
         if not isinstance(total, (int, float)) or total <= 0:
@@ -171,7 +172,7 @@ class ProgressHandler(logging.Handler):
                 summary = {"background": "Background ready", "install_browser": "Renderer ready",
                            "render_karaoke": "Karaoke video ready", "render_lyrics": "Lyrics video ready",
                            "runtime": "Runtime ready", "colab_setup": "Colab ready",
-                           "package": "Results packaged"}.get(key, label)
+                           "package": "Results packaged"}.get(stage, label)
                 self.message(f"✓ {summary}{duration}")
 
     def close(self):
@@ -179,6 +180,13 @@ class ProgressHandler(logging.Handler):
             self.progress.stop()
             self.started = False
         super().close()
+
+
+def stage_key(event: dict) -> str:
+    """Identify a stage; concurrent renders reuse nested ids, so a parent scopes them."""
+    stage = str(event.get("id", event["label"]))
+    parent = event.get("parent")
+    return f"{parent}/{stage}" if isinstance(parent, str) and parent else stage
 
 
 def notify(label: str, *, stage: str | None = None, **fields) -> None:
@@ -375,7 +383,7 @@ class RemoteProgress:
             return
         self.last_update = self.clock()
         self.last_stage = event["label"]
-        key = str(event.get("id", event["label"]))
+        key = stage_key(event)
         if event.get("state", "running") == "running":
             self.active_stages[key] = event["label"]
         else:
@@ -384,7 +392,7 @@ class RemoteProgress:
         if not self.started:
             notify(self.label, stage="colab", state="stopped")
             self.started = True
-        if key == "runtime" and event.get("state") == "done":
+        if event.get("id") == "runtime" and event.get("state") == "done":
             notify("Preparing Colab", stage="colab_setup", state="done")
 
     def check_silence(self):
