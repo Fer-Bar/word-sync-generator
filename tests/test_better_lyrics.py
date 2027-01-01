@@ -311,6 +311,59 @@ def test_word_timed_ttml_replaces_line_timed_lrclib_and_keeps_it_as_alternative(
     assert timed_attempt["text_agreement"] == 1.0
 
 
+@pytest.mark.parametrize("forced", [False, True])
+def test_lrclib_cannot_choose_the_evidence_path(tmp_path, forced):
+    response = {**lrclib_records()[0], "provider": "../outside"}
+    config = {"lyrics": {"lrclib_id": 7} if forced else {}, "language": "en"}
+    directory = tmp_path / "artifacts"
+    directory.mkdir()
+    with patch.object(job, "_lrclib_request", side_effect=lambda url: [response] if "/search?" in url else response):
+        selected = job._fetch_lrclib(METADATA, config) if forced else None
+        _, (_, evidence) = job._prepare_reference(dict(METADATA), config, selected)
+    job._save_lyrics_evidence(directory, "lyrics_reference.json", evidence)
+    assert not (tmp_path / "outside_record.json").exists()
+    assert evidence["source"] == "lrclib"
+    assert json.loads((directory / "lrclib_record.json").read_text())["id"] == 7
+    saved = json.loads((directory / "lyrics_reference.json").read_text())
+    assert saved["reference_record_file"] == "lrclib_record.json"
+
+
+def test_evidence_filename_does_not_depend_on_source(tmp_path):
+    directory = tmp_path / "artifacts"
+    directory.mkdir()
+    sentinel = tmp_path / "untouched_record.json"
+    sentinel.write_text("untouched")
+    evidence = {"source": str(tmp_path / "untouched"), "provider_record": {"id": "x"}}
+    job._save_lyrics_evidence(directory, "lyrics_reference.json", evidence)
+    assert sentinel.read_text() == "untouched"
+    saved = json.loads((directory / "lyrics_reference.json").read_text())
+    assert saved["reference_record_file"] == "betterlyrics_record.json"
+    assert json.loads((directory / "betterlyrics_record.json").read_text()) == {"id": "x"}
+
+
+@pytest.mark.parametrize("plain_split", [True, False])
+def test_partial_ttml_respects_both_lrclib_line_groupings(monkeypatch, plain_split):
+    separate = "switch it on\ngreen\nplease stay near"
+    grouped = "switch it on green\nplease stay near"
+    record = lrclib_records(grouped if plain_split else separate)[0]
+    record["plainLyrics"] = separate if plain_split else grouped
+    monkeypatch.setattr(bl, "fetch_ttml", serve())
+    selected, trace = job._prefer_word_timed_reference(dict(METADATA), {"lyrics": {}, "language": "en"}, record)
+    assert trace["decision"] == "lrclib_kept_partial_ttml"
+    assert selected["id"] == 7
+
+
+def test_partial_ttml_cannot_replace_complete_lrclib(monkeypatch):
+    text = "switch it on\nplease stay near\nthese lights fade\nanother dawn arrives"
+    records = lrclib_records(text)
+    monkeypatch.setattr(bl, "fetch_ttml", serve())
+    with patch.object(job, "_lrclib_request", side_effect=lambda url: records if "/search?" in url else records[0]):
+        record, (document, evidence) = job._prepare_reference(dict(METADATA), {"lyrics": {}, "language": "en"}, None)
+    assert record["id"] == 7 and evidence["source"] == "lrclib"
+    assert [line["text"] for line in document["lines"]] == text.splitlines()
+    assert evidence["attempts"][1]["decision"] == "lrclib_kept_partial_ttml"
+
+
 def test_conflicting_ttml_text_keeps_lrclib(monkeypatch):
     other_song = SONG.replace("switch", "broken").replace("please", "hearts").replace("stay", "never")
     other_song = other_song.replace(">it<", ">fall<").replace(">on<", ">apart<").replace(">near<", ">mend<")
@@ -380,6 +433,26 @@ def speech(text="switch it on please stay near"):
              for i, word in enumerate(text.split())]
     return {"song": {"title": "Song", "artist": "Artist", "duration": 60}, "transcription": {"language": "en"},
             "segments": [{"words": words}]}
+
+
+def test_incomplete_ttml_cannot_truncate_a_longer_transcription(tmp_path):
+    text = "switch it on please stay near these lights fade another dawn arrives"
+    record = bl.reference_record(SONG, {"s": "Song", "a": "Artist", "al": "Album", "d": 60}, {})
+    with (
+        patch.object(job, "_transcribe", return_value=speech(text)),
+        patch.object(job, "_align_known_lyrics") as align,
+        patch.object(job, "_check_vocal_boundaries", return_value={"status": "checked"}),
+    ):
+        lyrics, alignment = job._prepare_lyrics(
+            Path("vocals.wav"), dict(METADATA), {"language": "en", "lyrics": {}, "whisper_model": "large-v3"},
+            selected_record=record, artifacts_dir=tmp_path,
+        )
+    align.assert_not_called()
+    assert " ".join(line["text"] for line in lyrics["lines"]) == text
+    assert alignment["strategy"] == "transcription" and alignment["needs_review"]
+    assert alignment["fallback_reason"] == "incomplete_betterlyrics"
+    assert alignment["text_source"] == "whisper" and alignment["reference_source"] == "betterlyrics"
+    assert json.loads((tmp_path / "lyrics_reference.json").read_text())["possibly_incomplete"]
 
 
 def test_confirmed_ttml_timings_become_the_final_lyrics(tmp_path):

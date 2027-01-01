@@ -26,8 +26,13 @@ La respuesta no identifica la grabación, así que se aplican las mismas pruebas
 título, artista, duración compatible y ninguna línea fuera del audio. Además, su texto debe
 coincidir con el de LRCLIB cuando existen ambos: se mide qué parte del texto más corto aparece
 en orden en el otro. En 26 canciones, la misma canción dio al menos 0,88 y 650 pares de canciones
-distintas como mucho 0,17; el umbral es 0,5. Si no coincide, o si Better Lyrics solo tiene tiempos
-por línea, se conserva LRCLIB como hasta ahora.
+distintas como mucho 0,17; el umbral es 0,5. Si no coincide, si alguna línea de LRCLIB no tiene
+ninguna palabra coincidente en orden o si Better Lyrics solo tiene tiempos por línea, se conserva
+LRCLIB. Un fragmento puede tener una coincidencia del 100 % y aun así omitir versos.
+
+Si la comparación con Whisper indica que la letra de Better Lyrics está incompleta, se usa la
+transcripción y se marca para revisión (`incomplete_betterlyrics`). La respuesta de cada proveedor
+se guarda con un nombre fijo: `lrclib_record.json` o `betterlyrics_record.json`.
 
 Los tiempos se mantienen como resultado final solo si Whisper los confirma en la grabación, igual
 que los tiempos por palabra de LRCLIB. Si no, el texto y la estructura de Better Lyrics se alinean
