@@ -537,6 +537,7 @@ def run_job(args: argparse.Namespace) -> Path:
             REMOTE_LYRICS_MODULE: LYRICS_MODULE,
             REMOTE_REFERENCES_MODULE: REFERENCES_MODULE,
             Path("/content/karaoke_song_identity.py"): PACKAGE_ROOT / "song_identity.py",
+            Path("/content/karaoke_better_lyrics.py"): PACKAGE_ROOT / "better_lyrics.py",
         }
         if source_kind == "file":
             resources[Path(remote_source)] = Path(source_value)

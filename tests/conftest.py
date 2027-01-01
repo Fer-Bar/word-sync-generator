@@ -22,6 +22,17 @@ def pytest_sessionstart():
         )
 
 
+@pytest.fixture(autouse=True)
+def offline_better_lyrics(monkeypatch):
+    """Keep preparation tests hermetic: the public lyrics API answers only through explicit fakes."""
+    from karaoke_app import better_lyrics
+
+    def not_cached(query, **kwargs):
+        return None, {"status": 401, "reason": "not_cached"}
+
+    monkeypatch.setattr(better_lyrics, "fetch_ttml", not_cached)
+
+
 @pytest.fixture
 def prepared_project(tmp_path):
     root = tmp_path / "song"
