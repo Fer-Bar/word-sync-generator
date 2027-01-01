@@ -47,8 +47,18 @@ def environment():
 
 
 def run_cli(*arguments, cwd=None):
-    return subprocess.run([sys.executable, "-m", "karaoke_app.cli", *map(str, arguments)],
-                          capture_output=True, text=True, timeout=20, env=environment(), cwd=cwd)
+    command = [sys.executable, "-m", "karaoke_app.cli", *map(str, arguments)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env=environment(), cwd=cwd) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    # Diagnostic log names end with the writer's PID; parallel tests share the log directory.
+    result.pid = process.pid
+    return result
 
 
 def run_terminal(project, answers):
@@ -104,7 +114,6 @@ def test_configure_status_and_validate_round_trip(project):
     invocation = project / "invocation"
     invocation.mkdir()
     before = snapshot(project)
-    logs_before = snapshot(ROOT / ".karaoke/logs")
     invocation_before = snapshot(invocation)
     status = run_cli("--verbose", "status", project, cwd=invocation)
     assert status.returncode == 0, status.stderr
@@ -113,7 +122,7 @@ def test_configure_status_and_validate_round_trip(project):
     assert validate.returncode == 0, validate.stderr
     assert "Colab not started" in validate.stderr
     assert snapshot(project) == before
-    assert snapshot(ROOT / ".karaoke/logs") == logs_before
+    assert not [path for pid in (status.pid, validate.pid) for path in (ROOT / ".karaoke/logs").glob(f"*-{pid}.log")]
     assert snapshot(invocation) == invocation_before
 
 
