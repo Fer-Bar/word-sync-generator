@@ -113,7 +113,7 @@ window.renderFrame = time => {
   for(const animation of document.getAnimations())animation.pause();
   // The edge fade is an identity between its bands, yet compositing it costs a full-frame pass.
   // The reach bounds ink drawn outside line boxes: glyph overshoot, word motion, past-line blur
-  // (em-relative) and the 0.8rem glow (fixed pixels). Measured overflow stays below a third of it.
+  // (em-relative) and the 0.8rem glow (fixed pixels). Measured overflow stays below half of it.
   const reach=scene.font_size*.5+24;
   const fades=painted.some(element=>{
     const box=element.getBoundingClientRect();
