@@ -9,9 +9,10 @@ function bezier(t, x1=.86, y1=0, x2=.2, y2=1) {
   for(let i=0;i<20;i++){const u=(lo+hi)/2;if(value(u,x1,x2)<t)lo=u;else hi=u;}
   return value((lo+hi)/2,y1,y2);
 }
-let renderer, scene, groups, records;
+let renderer, scene, groups, records, mount, marginV;
 window.setup = async data => {
   scene=data;
+  mount=document.querySelector('#mount');
   const ink = /^#[0-9a-f]{6}$/i.test(data.ink_color) ? data.ink_color : "#FFFFFF";
   const inactive = data.mode==='karaoke' && /^#[0-9a-f]{6}$/i.test(data.inactive_color)
     ? data.inactive_color : `color-mix(in srgb, ${ink} 30%, transparent)`;
@@ -31,8 +32,8 @@ window.setup = async data => {
   renderer.setLyrics(data.lyrics);
   records=renderer.lines;
   forEveryLiveView(engine=>{engine.lineCullObserver?.disconnect();engine.culledLineElements.clear();});
-  const marginV = data.margin_v ?? Math.round(data.height * .22);
-  document.querySelector('#mount').style.setProperty('--margin-v', `${marginV}px`);
+  marginV = data.margin_v ?? Math.round(data.height * .22);
+  mount.style.setProperty('--margin-v', `${marginV}px`);
   for(const record of records){
     record.lyricElement.style.left=`${data.margin}px`;
     record.lyricElement.style.width=`${data.width-2*data.margin}px`;
@@ -71,6 +72,7 @@ window.renderFrame = time => {
   const changing=selected>0 ? bezier((time-(current.start-.35))/.65) : 1;
   const scrollOffset=selected>0 ? groups[selected-1].offset*(1-changing)+current.offset*changing : current.offset;
   const activeLine=current.lines.findLast(line=>time>=records[line.index].time)?.index ?? current.lines[0].index;
+  const painted=[];
   for(let i=0;i<groups.length;i++){
     const group=groups[i];
     const allowed=visible && (scene.mode==='karaoke' || i===selected && time<=group.end+.35);
@@ -86,6 +88,7 @@ window.renderFrame = time => {
       // Keep effects tied to media time, including when seeking across hidden lines.
       record.isAnimating=false;
       if(!onScreen)continue;
+      painted.push(element);
       if(scene.mode==='karaoke' && scene.inactive_color){
         const upcoming=line.index!==activeLine && time<record.time;
         for(const state of ['active','inactive']){
@@ -106,8 +109,17 @@ window.renderFrame = time => {
     }
   }
   renderer.tick(time,{isPlaying:false,smoothScroll:false});
-  document.querySelector('#mount').scrollTop=0;
+  mount.scrollTop=0;
   for(const animation of document.getAnimations())animation.pause();
+  // The edge fade is an identity between its bands, yet compositing it costs a full-frame pass.
+  // The reach bounds ink drawn outside line boxes: glyph overshoot, word motion, past-line blur
+  // (em-relative) and the 0.8rem glow (fixed pixels). Measured overflow stays below half of it.
+  const reach=scene.font_size*.5+24;
+  const fades=painted.some(element=>{
+    const box=element.getBoundingClientRect();
+    return box.top-reach<marginV || box.bottom+reach>scene.height-marginV;
+  });
+  mount.classList.toggle('unmasked',!fades);
 };
 window.lyricsDiagnostics = () => records.map(record=>({
   time:record.time,box:record.lyricElement.getBoundingClientRect().toJSON(),

@@ -11,7 +11,12 @@ from PIL import Image, ImageFilter
 
 from colab import karaoke_job
 from karaoke_app.cli import _create_render_bundle, build_background_parser, run_background
-from karaoke_app.cosmic_background import CosmicBackground, normalize_cosmic_background, render_cosmic_video
+from karaoke_app.cosmic_background import (
+    CosmicBackground,
+    _ordered_frames,
+    normalize_cosmic_background,
+    render_cosmic_video,
+)
 from karaoke_app.job_document import validate_job_document
 
 
@@ -59,6 +64,30 @@ def test_detail_adds_fine_grain_including_between_the_veils():
     dark_regions = np.array(smooth).mean(axis=2) < 15
     assert dark_regions.any()
     assert grain_detail[dark_regions].std() > smooth_detail[dark_regions].std() + 0.3
+
+
+def test_dust_table_matches_per_pixel_shading():
+    renderer = CosmicBackground({"kind": "cosmic", "overlay_opacity": 0.3, "detail": 0.8}, 64, 36)
+    rng = np.random.default_rng(3)
+    veil = rng.integers(0, 256, (36, 64, 3), dtype=np.uint8)
+    grain = rng.integers(0, 256, (36, 64), dtype=np.uint8)
+    cfg = renderer.config
+    pixels = veil.astype(np.float32)
+    dust = grain.astype(np.float32)[..., None] / 255
+    pixels += (pixels - renderer._rgb("base_color")) * cfg["detail"] * (dust - 0.25) * 1.8
+    pixels += renderer._rgb("color") * cfg["opacity"] * cfg["brightness"] * cfg["detail"] * dust**2 * 0.22
+    pixels *= 1 - cfg["overlay_opacity"]
+    index = veil.astype(np.uint16) << 8 | grain[..., None]
+    shaded = np.stack([renderer.dust_lut[channel][index[..., channel]] for channel in range(3)], axis=-1)
+    assert np.array_equal(shaded, np.clip(pixels, 0, 255).astype(np.uint8))
+
+
+@pytest.mark.parametrize("appearance", ["cosmic", "fluid"])
+def test_parallel_frames_keep_order_and_bytes(appearance):
+    renderer = CosmicBackground({"kind": "cosmic", "appearance": appearance}, 96, 54)
+    instants = [index / 7 for index in range(12)]
+    sequential = [renderer.frame(seconds).tobytes() for seconds in instants]
+    assert list(_ordered_frames(renderer, instants, workers=3)) == sequential
 
 
 def test_job_bundle_and_remote_render_share_generator(tmp_path, monkeypatch):

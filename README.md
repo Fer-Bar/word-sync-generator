@@ -164,6 +164,7 @@ el navegador ni la configuración del proyecto.
 uv run karaoke render outputs/JOB_ID --mode both
 ```
 
+Con `--mode both` ambos videos se generan a la vez en la misma sesión, sin cambiar sus fotogramas.
 Usa `--mode lyrics` o `--mode karaoke` para producir uno solo. Los MP4, subtítulos,
 miniaturas y datos de cada render quedan en `outputs/JOB_ID/renders/`.
 Las variantes anteriores se conservan. La limpieza es explícita y reversible:

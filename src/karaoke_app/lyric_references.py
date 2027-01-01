@@ -8,7 +8,6 @@ import math
 import os
 import re
 import unicodedata
-from array import array
 from collections.abc import Callable
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -619,30 +618,27 @@ def _unambiguous_matches(expected: list[str], observed: list[str]) -> dict[int, 
         return dict(enumerate(range(len(expected))))
     n, m = len(expected), len(observed)
     # Keep pathological inputs bounded; missing anchors are safer than greedy repeated-chorus matches.
-    if n * m > 4_000_000:
+    if not n * m or n * m > 4_000_000:
         return {}
-    prefix = [array("I", [0]) * (m + 1) for _ in range(n + 1)]
-    suffix = [array("I", [0]) * (m + 1) for _ in range(n + 1)]
+    import numpy as np
+
+    codes: dict[str, int] = {}
+    equal = (np.array([codes.setdefault(unit, len(codes)) for unit in expected], dtype=np.int64)[:, None]
+             == np.array([codes.setdefault(unit, len(codes)) for unit in observed], dtype=np.int64)[None, :])
+    # LCS(i+1, j+1) = max(LCS(i, j+1), LCS(i, j) + match, LCS(i+1, j)). The first two terms only
+    # read the previous row, and the left neighbour is a running maximum, so each row vectorizes.
+    prefix = np.zeros((n + 1, m + 1), dtype=np.int32)
+    suffix = np.zeros((n + 1, m + 1), dtype=np.int32)
     for i in range(n):
-        for j in range(m):
-            prefix[i + 1][j + 1] = (
-                prefix[i][j] + 1 if expected[i] == observed[j] else max(prefix[i][j + 1], prefix[i + 1][j])
-            )
+        np.maximum.accumulate(np.maximum(prefix[i, 1:], prefix[i, :-1] + equal[i]), out=prefix[i + 1, 1:])
     for i in range(n - 1, -1, -1):
-        for j in range(m - 1, -1, -1):
-            suffix[i][j] = (
-                suffix[i + 1][j + 1] + 1 if expected[i] == observed[j] else max(suffix[i + 1][j], suffix[i][j + 1])
-            )
-    optimum = prefix[n][m]
-    unique = {}
-    for i in range(n):
-        candidates = [
-            j for j in range(m) if expected[i] == observed[j] and prefix[i][j] + 1 + suffix[i + 1][j + 1] == optimum
-        ]
-        can_skip = any(prefix[i][j] + suffix[i + 1][j] == optimum for j in range(m + 1))
-        if len(candidates) == 1 and not can_skip:
-            unique[i] = candidates[0]
-    return unique
+        suffix[i, :-1] = np.maximum.accumulate(np.maximum(suffix[i + 1, :-1], suffix[i + 1, 1:] + equal[i])[::-1])[::-1]
+    optimum = prefix[n, m]
+    through = equal & (prefix[:-1, :-1] + 1 + suffix[1:, 1:] == optimum)
+    can_skip = (prefix[:-1] + suffix[1:] == optimum).any(axis=1)
+    single = (through.sum(axis=1) == 1) & ~can_skip
+    first = through.argmax(axis=1)
+    return {int(i): int(first[i]) for i in np.flatnonzero(single)}
 
 
 def compare_reference(lines: list[dict[str, Any]], transcript: dict[str, Any]) -> dict[str, Any]:

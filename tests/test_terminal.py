@@ -290,6 +290,26 @@ def test_terminal_keeps_live_progress_and_only_one_completed_summary(monkeypatch
         presenter.close()
 
 
+def test_concurrent_modes_keep_separate_nested_progress():
+    console = Console(file=io.StringIO(), width=120, height=30, force_terminal=True, force_interactive=True)
+    presenter = ProgressHandler(console)
+    presenter.progress.live.auto_refresh = False
+    try:
+        for mode in ("karaoke", "lyrics"):
+            presenter.event({'kind': 'stage', 'id': f'render_{mode}', 'label': f'Rendering {mode} video'})
+            presenter.event({'kind': 'stage', 'id': 'frames', 'parent': f'render_{mode}', 'reset': True,
+                             'label': f'Drawing {mode} frames', 'completed': 10, 'total': 100})
+        presenter.event({'kind': 'stage', 'id': 'frames', 'parent': 'render_karaoke',
+                         'label': 'Drawing karaoke frames', 'completed': 60, 'total': 100})
+        progress = {task.description: task.completed for task in presenter.progress.tasks}
+        assert progress['Drawing karaoke frames'] == 60 and progress['Drawing lyrics frames'] == 10
+        presenter.event({'kind': 'stage', 'id': 'frames', 'parent': 'render_karaoke',
+                         'label': 'Drawing karaoke frames', 'state': 'done'})
+        assert 'Drawing lyrics frames' in {task.description for task in presenter.progress.tasks}
+    finally:
+        presenter.close()
+
+
 def test_redirected_progress_shows_rate_limited_milestones():
     now = [0]
     output = io.StringIO()

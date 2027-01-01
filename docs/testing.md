@@ -13,7 +13,7 @@ uv sync --locked --dev --python 3.12
 uv run playwright install --with-deps chromium
 uv run python -c "from karaoke_app.lyrics_plus import switzer_font; switzer_font()"
 uv run ruff check .
-uv run pytest -q -rs
+uv run pytest -q -rs -n auto
 uv run python scripts/build_notebook.py
 uv run python scripts/build_notebook.py --check
 ```
@@ -27,6 +27,10 @@ repositorio, wheel/sdist ni artefactos CI. Los bundles de render privados pueden
 incluirla para uso propio; no deben compartirse con terceros, que deben obtener su
 copia de Fontshare. La licencia restringe la redistribución. Consulta la [licencia de Fontshare](https://www.fontshare.com/licenses).
 Con `CI` definido, pytest también falla antes de recopilar pruebas si falta Switzer.
+
+`-n auto` reparte la suite entre todos los núcleos con pytest-xdist: en una máquina de 8 núcleos
+bajó de 78 s a 25 s, y con 4 procesos a 33 s. Sin la opción, la ejecución es secuencial.
+Las pruebas no deben depender del orden ni de archivos compartidos que otras escriban a la vez.
 
 Para iterar sobre la preparación local y el render:
 

@@ -41,7 +41,7 @@ jobs:
               if not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
                   raise SystemExit(f"Unverified Switzer file: {name}. Review Fontshare source and license before updating pins.")
           PYTHON
-      - run: uv run pytest -q -rs
+      - run: uv run pytest -q -rs -n auto
       - name: Build and verify the canonical notebook delivery
         run: |
           uv run python scripts/build_notebook.py

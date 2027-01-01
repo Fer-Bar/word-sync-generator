@@ -63,9 +63,9 @@ Dialogue: 0,0:00:02.30,0:00:03.00,Default,,0,0,0,,Lyrics
         assert command[0] == "ffmpeg"
         return subprocess.run([ffmpeg, "-loglevel", "error", *command[1:]], capture_output=True, text=True, check=True)
 
-    def encode(command, duration):
+    def encode(command, duration, **progress):
         assert command[0] == "ffmpeg"
-        _encode_progress([ffmpeg, "-loglevel", "error", *command[1:]], duration)
+        _encode_progress([ffmpeg, "-loglevel", "error", *command[1:]], duration, **progress)
 
     with (
         patch.object(karaoke_job, "WORK_DIR", tmp_path / "remote"),

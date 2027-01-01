@@ -242,3 +242,84 @@ def test_nvenc_probe_checks_encoding_not_encoder_listing():
     command = execute.call_args.args[0]
     assert "-frames:v" in command
     assert command[command.index("-c:v") + 1] == "h264_nvenc"
+
+
+def test_both_modes_render_at_once_and_a_failure_stops_the_other():
+    cancel = threading.Event()
+    both_running = threading.Barrier(2, timeout=3)
+    stopped = []
+
+    def failing_mode():
+        both_running.wait()
+        raise RuntimeError("karaoke encoder failed")
+
+    def other_mode():
+        both_running.wait()
+        assert cancel.wait(3), "the failure did not stop the other mode"
+        stopped.append(True)
+        raise RuntimeError("Lyrics render cancelled")
+
+    with pytest.raises(RuntimeError, match="karaoke encoder failed"):
+        job._run_renders([failing_mode, other_mode], cancel)
+    assert stopped == [True]
+
+
+def test_successful_concurrent_modes_are_not_cancelled():
+    cancel = threading.Event()
+    finished = []
+    job._run_renders([lambda: finished.append("karaoke"), lambda: finished.append("lyrics")], cancel)
+    assert sorted(finished) == ["karaoke", "lyrics"]
+    assert not cancel.is_set()
+
+
+def test_cancelled_capture_stops_before_the_next_frame():
+    cancel = threading.Event()
+    page = MagicMock()
+
+    def screenshot(**_):
+        cancel.set()
+        return b"png"
+
+    page.screenshot.side_effect = screenshot
+    stream = io.BytesIO()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        browser._write_browser_frames(page, {"fps": 10, "mode": "karaoke", "groups": [{"start": 0, "end": 1}]},
+                                      stream, duration=1, cancel=cancel)
+    assert stream.getvalue() == b"png"
+
+
+def test_cancelled_encode_stops_ffmpeg_without_cpu_fallback(tmp_path):
+    import time
+
+    import imageio_ffmpeg
+
+    cancel = threading.Event()
+    threading.Timer(.3, cancel.set).start()
+    began = time.monotonic()
+    # RuntimeError, not CalledProcessError: _render_video retries the latter with libx264.
+    with pytest.raises(RuntimeError, match="cancelled"):
+        job._encode_progress([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=600",
+                              "-c:v", "libx264", str(tmp_path / "long.mp4")], 600, cancel=cancel)
+    assert time.monotonic() - began < 10
+
+
+def test_presence_checks_reuse_the_transcription_model(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    model = MagicMock()
+    model.transcribe.return_value = (
+        [SimpleNamespace(words=[SimpleNamespace(word="hello", start=1, end=1.3, probability=.9)])],
+        SimpleNamespace(language="en", language_probability=.9),
+    )
+    load = MagicMock(return_value=model)
+    monkeypatch.setattr(job, "_load_whisper_model", load)
+    samples = np.full(20 * 16000, .1, dtype="<f4")
+    monkeypatch.setattr(job.subprocess, "run", MagicMock(return_value=SimpleNamespace(stdout=samples.tobytes())))
+    config = {"language": "en", "whisper_model": "large-v3"}
+    whisper = job._shared_whisper_model(config)
+    job._transcribe(Path("vocals.flac"), {"title": "Song", "uploader": None, "duration": 20}, config, whisper=whisper)
+    job._lyric_presence_inspector(Path("vocals.flac"), None, config, whisper)(0, 5000)
+    load.assert_called_once_with("large-v3")
+    assert model.transcribe.call_count == 2

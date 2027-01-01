@@ -807,3 +807,41 @@ lines:
     assert provenance['word_timing'] == 'provided'
     assert [w['start_ms'] for line in lyrics['lines'] for w in line['words']] == [1100, 1550, 2100, 2600, 3050, 3600]
     assert lyrics['lines'][0]['words'][-1]['text'] == 'on'
+
+
+def _reference_unambiguous_matches(expected, observed):
+    """Direct transcription of the LCS definition: forced matches shared by every optimal alignment."""
+    n, m = len(expected), len(observed)
+    prefix = [[0] * (m + 1) for _ in range(n + 1)]
+    suffix = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n):
+        for j in range(m):
+            prefix[i + 1][j + 1] = (prefix[i][j] + 1 if expected[i] == observed[j]
+                                    else max(prefix[i][j + 1], prefix[i + 1][j]))
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            suffix[i][j] = (suffix[i + 1][j + 1] + 1 if expected[i] == observed[j]
+                            else max(suffix[i + 1][j], suffix[i][j + 1]))
+    optimum, unique = prefix[n][m], {}
+    for i in range(n):
+        through = [j for j in range(m)
+                   if expected[i] == observed[j] and prefix[i][j] + 1 + suffix[i + 1][j + 1] == optimum]
+        if len(through) == 1 and not any(prefix[i][j] + suffix[i + 1][j] == optimum for j in range(m + 1)):
+            unique[i] = through[0]
+    return unique
+
+
+def test_forced_matches_equal_the_lcs_definition_including_repeated_choruses():
+    import random
+
+    rng = random.Random(0)
+    for _ in range(400):
+        vocabulary = [f"w{index}" for index in range(rng.randint(1, 8))]
+        expected = [rng.choice(vocabulary) for _ in range(rng.randint(0, 30))]
+        observed = ([unit for unit in expected if rng.random() > .2] if rng.random() < .4
+                    else [rng.choice(vocabulary) for _ in range(rng.randint(0, 30))])
+        matches = refs._unambiguous_matches(expected, observed)
+        reference = _reference_unambiguous_matches(expected, observed) if expected != observed \
+            else dict(enumerate(range(len(expected))))
+        assert matches == reference and list(matches) == list(reference)
+        assert all(type(key) is int and type(value) is int for key, value in matches.items())

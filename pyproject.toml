@@ -29,6 +29,7 @@ build-backend = "hatchling.build"
 dev = [
     "packaging>=25",
     "pytest>=9.1.1",
+    "pytest-xdist>=3.8",
     "ruff>=0.12.0",
 ]
 

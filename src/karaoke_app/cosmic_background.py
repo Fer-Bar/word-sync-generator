@@ -2,11 +2,15 @@
 
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +104,29 @@ class CosmicBackground:
         coarse = coarse.resize((grain_size[1], grain_size[0]), Image.Resampling.BILINEAR)
         grain = np.clip(fine * 0.75 + np.array(coarse, dtype=np.float32) / 255 * 0.25, 0, 1)
         self.grain = Image.fromarray((grain * 255).astype(np.uint8))
+        self.grain.load()  # Frames may be drawn from several threads; never load lazily inside one.
+        self.dust_lut = self._dust_lut()
+
+    def _rgb(self, key: str) -> np.ndarray:
+        color = self.config[key].lstrip("#")
+        return np.array([int(color[i:i + 2], 16) for i in (0, 2, 4)])
+
+    def _dust_lut(self) -> np.ndarray:
+        """Tabulate the dust shading for every (veil, grain) byte pair with the per-pixel formula.
+
+        Each output channel depends only on that channel's veil byte and the grain byte, so
+        evaluating the same float operations on all 256 x 256 pairs gives identical bytes at a
+        fraction of the full-frame cost. Indexed as ``lut[channel, veil << 8 | grain]``.
+        """
+        cfg = self.config
+        pixels = np.repeat(np.arange(256, dtype=np.float32)[:, None, None], 256, axis=1).repeat(3, axis=2)
+        dust = (np.arange(256, dtype=np.float32) / 255)[None, :, None]
+        emission = pixels - self._rgb("base_color")
+        pixels += emission * cfg["detail"] * (dust - 0.25) * 1.8
+        pixels += self._rgb("color") * cfg["opacity"] * cfg["brightness"] * cfg["detail"] * dust**2 * 0.22
+        pixels *= 1 - cfg["overlay_opacity"]
+        table = np.clip(pixels, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(table.reshape(256 * 256, 3).T)
 
     def frame(self, seconds: float) -> Image.Image:
         """Return an RGB frame; motion closes seamlessly after loop_seconds."""
@@ -128,17 +155,11 @@ class CosmicBackground:
         veil = ribbon * (0.2 + 0.6 * haze) + haze * 0.16 + glow * 0.32
         density = np.clip(veil * (0.5 + cfg["density"]), 0, 1) ** cfg["contrast"]
         light = np.clip(ribbon * haze * 0.7, 0, 1)[..., None]
-
-        def rgb(key: str) -> np.ndarray:
-            color = cfg[key].lstrip("#")
-            return np.array([int(color[i:i + 2], 16) for i in (0, 2, 4)])
-
-        tint = rgb("color") * (1 - light) + rgb("secondary_color") * light
+        tint = self._rgb("color") * (1 - light) + self._rgb("secondary_color") * light
         alpha = (density * cfg["opacity"])[..., None]
-        pixels = (rgb("base_color") * (1 - alpha) + tint * alpha * cfg["brightness"])
+        pixels = (self._rgb("base_color") * (1 - alpha) + tint * alpha * cfg["brightness"])
         smooth = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2))
         smooth = smooth.resize(self.size, Image.Resampling.LANCZOS)
-        pixels = np.array(smooth, dtype=np.float32)
         shift = cfg["speed"] * 24
         grain = self.grain.transform(
             self.size, Image.Transform.AFFINE,
@@ -147,12 +168,14 @@ class CosmicBackground:
             Image.Resampling.BILINEAR,
         )
         # Dust also catches a little light in the dark gaps, as in the reference's granular veil.
-        dust = np.array(grain, dtype=np.float32)[..., None] / 255
-        emission = pixels - rgb("base_color")
-        pixels += emission * cfg["detail"] * (dust - 0.25) * 1.8
-        pixels += rgb("color") * cfg["opacity"] * cfg["brightness"] * cfg["detail"] * dust**2 * 0.22
-        pixels *= 1 - cfg["overlay_opacity"]
-        return Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8))
+        veil = np.asarray(smooth)
+        dust = np.asarray(grain, dtype=np.uint16)
+        shaded = np.empty_like(veil)
+        for channel in range(3):
+            # Every index is below 65536, so "clip" only skips numpy's bounds-check buffering.
+            np.take(self.dust_lut[channel], veil[..., channel].astype(np.uint16) << 8 | dust,
+                    out=shaded[..., channel], mode="clip")
+        return Image.fromarray(shaded)
 
     def _fluid_frame(self, x: np.ndarray, y: np.ndarray) -> Image.Image:
         cfg = self.config
@@ -166,6 +189,31 @@ class CosmicBackground:
         pixels = np.clip(pixels, 0, 110)
         frame = Image.fromarray(pixels.astype(np.uint8)).filter(ImageFilter.GaussianBlur(12))
         return frame.resize(self.size, Image.Resampling.BILINEAR)
+
+
+def _ordered_frames(renderer: CosmicBackground, instants: list[float], workers: int | None = None):
+    """Yield RGB frame bytes in order while several frames are drawn at once.
+
+    Frames are independent functions of time and NumPy/Pillow release the GIL for their array
+    work, so threads overlap it. A short look-ahead bounds memory to a few frames.
+    """
+    workers = workers or min(4, os.cpu_count() or 1)
+    if workers == 1:
+        for seconds in instants:
+            yield renderer.frame(seconds).tobytes()
+        return
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="background") as executor:
+        pending = deque()
+        try:
+            for seconds in instants:
+                pending.append(executor.submit(lambda seconds=seconds: renderer.frame(seconds).tobytes()))
+                if len(pending) > workers:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def render_cosmic_video(
@@ -201,22 +249,23 @@ def render_cosmic_video(
             "-an", "-c:v", "libx264", "-preset", "fast", "-tune", "grain", "-crf", "16", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(output),
         ]
+        # Exactly one temporal period even when duration * fps is fractional.
+        instants = [start + frame * duration / frame_count for frame in range(frame_count)]
         with tempfile.TemporaryFile() as errors:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors)
             try:
                 last_progress = time.perf_counter()
-                for frame in range(frame_count):
-                    # Exactly one temporal period even when duration * fps is fractional.
-                    seconds = start + frame * duration / frame_count
-                    process.stdin.write(renderer.frame(seconds).tobytes())
-                    now = time.perf_counter()
-                    if frame == 0 or now - last_progress >= .5 or frame + 1 == frame_count:
-                        last_progress = now
-                        LOGGER.info("Background progress", extra={"user_event": {"kind": "stage",
-                            "id": "background_frames", "parent": "background", "label": "Drawing background frames",
-                            "completed": frame + 1, "total": frame_count,
-                            "detail": f"{frame + 1:,}/{frame_count:,} frames",
-                            "state": "done" if frame + 1 == frame_count else "running"}})
+                with closing(_ordered_frames(renderer, instants)) as frames:
+                    for frame, pixels in enumerate(frames):
+                        process.stdin.write(pixels)
+                        now = time.perf_counter()
+                        if frame == 0 or now - last_progress >= .5 or frame + 1 == frame_count:
+                            last_progress = now
+                            LOGGER.info("Background progress", extra={"user_event": {"kind": "stage",
+                                "id": "background_frames", "parent": "background",
+                                "label": "Drawing background frames", "completed": frame + 1, "total": frame_count,
+                                "detail": f"{frame + 1:,}/{frame_count:,} frames",
+                                "state": "done" if frame + 1 == frame_count else "running"}})
                 process.stdin.close()
                 if process.wait() != 0:
                     errors.seek(0)

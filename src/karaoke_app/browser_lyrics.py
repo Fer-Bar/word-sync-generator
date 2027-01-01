@@ -255,7 +255,7 @@ def _png_capture(page, metrics):
                 client.detach()
 
 
-def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=None, capture=None):
+def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=None, capture=None, cancel=None):
     fps = scene["fps"]
     count = max(1, math.ceil(duration * fps))
     blank = None
@@ -268,6 +268,8 @@ def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=Non
     stats.update(frames=count, captured_frames=0, reused_blank_frames=0,
                  draw_seconds=0.0, screenshot_seconds=0.0, pipe_seconds=0.0)
     for index in range(count):
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError(f"{scene['mode'].capitalize()} render cancelled")
         instant = start + index / fps
         visible = frame_has_lyrics(scene, instant)
         if not visible and blank is not None:
@@ -296,7 +298,7 @@ def _write_browser_frames(page, scene, stream, *, duration, start=0, metrics=Non
                 "reset": index == 0, "state": "done" if index + 1 == count else "running"}})
 
 
-def _encode_browser_video_sync(scene, font, command, *, duration, start=0, assets=ASSETS, metrics=None):
+def _encode_browser_video_sync(scene, font, command, *, duration, start=0, assets=ASSETS, metrics=None, cancel=None):
     if not math.isfinite(duration) or duration <= 0 or not math.isfinite(start) or start < 0:
         raise ValueError("Video duration must be positive and start non-negative")
     if type(scene["fps"]) is not int or not 1 <= scene["fps"] <= 120:
@@ -310,7 +312,7 @@ def _encode_browser_video_sync(scene, font, command, *, duration, start=0, asset
             try:
                 with _png_capture(page, metrics if metrics is not None else {}) as capture:
                     _write_browser_frames(page, scene, process.stdin, duration=duration, start=start,
-                                          metrics=metrics, capture=capture)
+                                          metrics=metrics, capture=capture, cancel=cancel)
                 process.stdin.close()
             except BrokenPipeError:
                 # FFmpeg may reject an encoder before consuming the first frame.
@@ -340,10 +342,15 @@ def _encode_browser_video_sync(scene, font, command, *, duration, start=0, asset
                 pass
 
 
-def encode_bundled_video(job_dir: Path, mode: str, command: list[str], duration: float, *, metrics=None) -> None:
-    """Stream transparent PNGs directly into the final compositor, without an intermediate MOV."""
+def encode_bundled_video(
+    job_dir: Path, mode: str, command: list[str], duration: float, *, metrics=None, cancel=None,
+) -> None:
+    """Stream transparent PNGs directly into the final compositor, without an intermediate MOV.
+
+    Setting ``cancel`` (a ``threading.Event``) stops the capture before its next frame.
+    """
     scene = json.loads((job_dir / f"{mode}.scene.json").read_text(encoding="utf-8"))
-    kwargs = {"duration": duration, "assets": job_dir / "browser_assets", "metrics": metrics}
+    kwargs = {"duration": duration, "assets": job_dir / "browser_assets", "metrics": metrics, "cancel": cancel}
     font = job_dir / "fonts/Switzer-Semibold.otf"
     # Colab's notebook kernel already runs asyncio; Playwright owns its worker thread.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:

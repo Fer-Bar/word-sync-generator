@@ -8,15 +8,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -379,6 +381,9 @@ def _render_existing_job(config: dict[str, Any]) -> None:
     else:
         _timed_call(performance, "system_fonts", _ensure_system_fonts)
         _timed_call(performance, "subtitle_font", _ensure_bebas_font)
+    nvenc = _nvenc_available()
+    cancel = threading.Event()
+    renders = []
     for mode in modes:
         source_ass = job_dir / f"{mode}.ass"
         if not source_ass.is_file():
@@ -414,14 +419,46 @@ def _render_existing_job(config: dict[str, Any]) -> None:
             render_config["lyrics_overlay"] = "pipe:0"
 
             def frame_writer(command, duration, mode=mode, mode_metrics=mode_metrics):
-                browser_renderer.encode_bundled_video(job_dir, mode, command, duration, metrics=mode_metrics)
+                browser_renderer.encode_bundled_video(job_dir, mode, command, duration, metrics=mode_metrics,
+                                                      cancel=cancel)
 
-        _timed_call(
-            performance, f"render_{mode}", _render_video, audio_path, video_path, render_config,
+        renders.append(partial(
+            _timed_call, performance, f"render_{mode}", _render_video, audio_path, video_path, render_config,
             ass_path=None if frame_writer else ass_path, frame_writer=frame_writer, metrics=mode_metrics,
-        )
+            nvenc=nvenc, cancel=cancel, mode=mode,
+        ))
+    _run_renders(renders, cancel)
     _write_performance(output_dir, performance)
     _create_archive(output_dir, Path(config["archive_path"]))
+
+
+def _run_renders(renders: list, cancel: threading.Event) -> None:
+    """Encode each mode in its own thread; every capture stays sequential, so frames are unchanged.
+
+    The first failure or an interruption stops the other modes, and the original error is raised.
+    """
+    if len(renders) == 1:
+        renders[0]()
+        return
+    failures: list[BaseException] = []
+
+    def run(render):
+        try:
+            render()
+        except BaseException as error:
+            failures.append(error)
+            cancel.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=len(renders), thread_name_prefix="render") as executor:
+        futures = [executor.submit(run, render) for render in renders]
+        try:
+            wait(futures)
+        except BaseException:
+            cancel.set()
+            raise
+    if failures:
+        raise failures[0]
 
 
 def _load_lyrics_module() -> Any:
@@ -733,13 +770,15 @@ def _prepare_lyrics(
         else:
             _event(f"Rebuilding word timings from audio: {timing_check['reason']}")
     alignment_context = AlignmentContext(vocals_path)
-    inspect_presence = _lyric_presence_inspector(vocals_path, original_audio, config)
+    whisper = _shared_whisper_model(config)
+    inspect_presence = _lyric_presence_inspector(vocals_path, original_audio, config, whisper)
     _save_lyrics_evidence(artifacts_dir, "lyrics_reference.json", evidence)
     transcript = None
     validation: dict[str, Any] = {"needs_review": True, "status": "unavailable", "lines": []}
     try:
         transcript = _timed_call(performance, "whisper", _transcribe, vocals_path, metadata, config,
-                                 reference_lines=document["lines"] if document else None, original_audio=original_audio)
+                                 reference_lines=document["lines"] if document else None, original_audio=original_audio,
+                                 whisper=whisper)
         _save_lyrics_evidence(artifacts_dir, "transcription.json", transcript)
     except RuntimeError as error:
         if document is None:
@@ -1101,8 +1140,11 @@ def _adapt_recording_reference(document, evidence, transcript, metadata, inspect
             {**evidence, "structure_lines": selected, "recording_presence": report})
 
 
-def _lyric_presence_inspector(vocals_path, original_audio, config):
-    """Reuse decoded audio, one model and bounded local retries across reference candidates."""
+def _lyric_presence_inspector(vocals_path, original_audio, config, whisper=None):
+    """Reuse decoded audio, one model and bounded local retries across reference candidates.
+
+    ``whisper`` returns the preparation's already loaded model, avoiding a second load of its weights.
+    """
     import numpy as np
 
     audio_cache, results = {}, {}
@@ -1135,7 +1177,7 @@ def _lyric_presence_inspector(vocals_path, original_audio, config):
                 audio_cache[source] = samples, rms, threshold
             samples, rms, threshold = audio_cache[source]
             if model is None:
-                model = _load_whisper_model(config["whisper_model"])
+                model = whisper() if whisper is not None else _load_whisper_model(config["whisper_model"])
             words = []
             # Overlap prevents a word cut by a chunk boundary from becoming evidence of absence.
             for offset in range(start_ms, end_ms, 14000):
@@ -2763,11 +2805,23 @@ def _load_whisper_model(model_name: str, cache_dir: Path | None = None):
     )
 
 
+def _shared_whisper_model(config: dict[str, Any]):
+    """Defer loading Whisper weights, then return the same model to every check of one preparation."""
+    loaded = []
+
+    def model():
+        if not loaded:
+            loaded.append(_load_whisper_model(config["whisper_model"]))
+        return loaded[0]
+
+    return model
+
+
 def _transcribe(
     vocals_path: Path, metadata: dict[str, Any], config: dict[str, Any], *, reference_lines: list | None = None,
-    original_audio: Path | None = None,
+    original_audio: Path | None = None, whisper=None,
 ) -> dict[str, Any]:
-    model = _load_whisper_model(config["whisper_model"])
+    model = whisper() if whisper is not None else _load_whisper_model(config["whisper_model"])
     stream_output = os.environ.get("KARAOKE_STREAM_OUTPUT") == "1"
     language = None if config["language"] == "auto" else config["language"]
     def decode(vad: bool, audio: Path = vocals_path, chunk_seconds: int = 15):
@@ -3041,7 +3095,12 @@ def _render_video(
     *,
     frame_writer=None,
     metrics: dict | None = None,
+    nvenc: bool | None = None,
+    cancel: threading.Event | None = None,
+    mode: str | None = None,
 ) -> None:
+    """Compose one video. ``nvenc`` reuses a probe result, ``cancel`` stops the encode early and
+    ``mode`` scopes its progress under that mode's render stage."""
     video = config["video"]
     width = video["width"]
     height = video["height"]
@@ -3203,12 +3262,15 @@ def _render_video(
         if metrics is not None:
             metrics["encoder"] = options[1]
         if frame_writer is None:
-            _encode_progress(command, duration)
+            progress = {"label": f"Encoding {mode} video", "parent": f"render_{mode}"} if mode else {}
+            if cancel is not None:
+                progress["cancel"] = cancel
+            _encode_progress(command, duration, **progress)
         else:
             frame_writer(command, duration)
 
     try:
-        if _nvenc_available():
+        if _nvenc_available() if nvenc is None else nvenc:
             try:
                 encode(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "25", "-b:v", "0"])
                 return
@@ -3370,28 +3432,34 @@ PLAYWRIGHT_PACKAGE = "playwright==1.62.0"
 
 
 
-def _encode_progress(command, duration):
-    """Measure encoded media time without parsing FFmpeg diagnostic messages."""
+def _encode_progress(command, duration, *, label="Encoding video", parent=None, cancel=None):
+    """Measure encoded media time without parsing FFmpeg diagnostic messages.
+
+    Setting ``cancel`` stops the encoder at its next progress report (FFmpeg reports twice a second).
+    """
     import tempfile
 
+    nested = {"parent": parent} if parent else {}
     command = [command[0], "-nostats", "-progress", "pipe:1", *command[1:]]
-    _event("Encoding video", stage="encoding", total=duration, completed=0, reset=True)
+    _event(label, stage="encoding", total=duration, completed=0, reset=True, **nested)
     with tempfile.TemporaryFile(mode="w+") as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
         try:
             for line in process.stdout:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError(f"{label} cancelled")
                 if line.startswith("out_time_us="):
                     try:
                         completed = min(duration, int(line.partition("=")[2]) / 1_000_000)
                     except ValueError:
                         continue
-                    _event("Encoding video", stage="encoding", total=duration, completed=completed)
+                    _event(label, stage="encoding", total=duration, completed=completed, **nested)
             if process.wait():
                 errors.seek(0)
                 details = errors.read()
                 LOGGER.debug("Encoder failed: %s", details)
                 raise subprocess.CalledProcessError(process.returncode, command, stderr=details)
-            _event("Encoding video", stage="encoding", state="done", total=duration, completed=duration)
+            _event(label, stage="encoding", state="done", total=duration, completed=duration, **nested)
         finally:
             if process.poll() is None:
                 process.kill()
