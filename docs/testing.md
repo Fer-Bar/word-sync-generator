@@ -100,6 +100,10 @@ Las pruebas conservan el control de la frontera Colab para provocar fallos repro
 4. Retirar una prueba solo después de identificar qué regresión detectaba y qué prueba
    conserva esa protección. No perseguir porcentajes de cobertura ni cantidades de tests.
 
+Ninguna prueba consulta la API de Better Lyrics: `tests/conftest.py` la sustituye por un doble
+sin red que responde «no está en caché», y `tests/test_better_lyrics.py` usa respuestas HTTP
+falsas para los aciertos, los límites y las caídas.
+
 La suite local no valida autenticación/transferencias reales de Colab, precisión acústica
 CTC/ASR, disponibilidad de proveedores ni velocidad de GPU. Esos escenarios requieren
 pruebas separadas con cuentas, audio autorizado y referencias revisadas. Los dobles de

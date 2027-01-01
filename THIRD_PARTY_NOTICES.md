@@ -25,6 +25,17 @@ bibliotecas, pesos de modelos, tipografías ni contenido aportado por el usuario
 - FFmpeg y Chromium son componentes externos. Sus condiciones dependen de la distribución
   y las opciones de compilación; no están relicenciados bajo Apache-2.0 por este proyecto.
 
+## Servicios de letras
+
+- [LRCLIB](https://lrclib.net/) y [Genius](https://genius.com/) aportan referencias de texto y tiempos.
+- La [API pública de Better Lyrics](https://docs.betterlyrics.org/) aporta letras sincronizadas
+  por sílaba ya presentes en su caché. Se usa según su documentación, sin clave y dentro de sus
+  límites por IP; su proyecto agradece un enlace a [Better Lyrics](https://better-lyrics.boidu.dev/).
+  Sus [términos](https://github.com/better-lyrics/better-lyrics/blob/master/TERMS.md) reservan
+  la API interna de la extensión, que esta aplicación no utiliza.
+
+Ningún proveedor concede derechos sobre las letras: pertenecen a sus autores y editoriales.
+
 Las versiones locales están registradas en [uv.lock](uv.lock), y las remotas en
 [colab/requirements.txt](colab/requirements.txt). El [README](README.md#tecnologías-y-proyectos)
 identifica los proyectos y servicios utilizados, incluido el editor externo LyricsEditor.
