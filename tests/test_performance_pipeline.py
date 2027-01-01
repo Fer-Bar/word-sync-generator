@@ -301,3 +301,25 @@ def test_cancelled_encode_stops_ffmpeg_without_cpu_fallback(tmp_path):
         job._encode_progress([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=600",
                               "-c:v", "libx264", str(tmp_path / "long.mp4")], 600, cancel=cancel)
     assert time.monotonic() - began < 10
+
+
+def test_presence_checks_reuse_the_transcription_model(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    model = MagicMock()
+    model.transcribe.return_value = (
+        [SimpleNamespace(words=[SimpleNamespace(word="hello", start=1, end=1.3, probability=.9)])],
+        SimpleNamespace(language="en", language_probability=.9),
+    )
+    load = MagicMock(return_value=model)
+    monkeypatch.setattr(job, "_load_whisper_model", load)
+    samples = np.full(20 * 16000, .1, dtype="<f4")
+    monkeypatch.setattr(job.subprocess, "run", MagicMock(return_value=SimpleNamespace(stdout=samples.tobytes())))
+    config = {"language": "en", "whisper_model": "large-v3"}
+    whisper = job._shared_whisper_model(config)
+    job._transcribe(Path("vocals.flac"), {"title": "Song", "uploader": None, "duration": 20}, config, whisper=whisper)
+    job._lyric_presence_inspector(Path("vocals.flac"), None, config, whisper)(0, 5000)
+    load.assert_called_once_with("large-v3")
+    assert model.transcribe.call_count == 2

@@ -770,13 +770,15 @@ def _prepare_lyrics(
         else:
             _event(f"Rebuilding word timings from audio: {timing_check['reason']}")
     alignment_context = AlignmentContext(vocals_path)
-    inspect_presence = _lyric_presence_inspector(vocals_path, original_audio, config)
+    whisper = _shared_whisper_model(config)
+    inspect_presence = _lyric_presence_inspector(vocals_path, original_audio, config, whisper)
     _save_lyrics_evidence(artifacts_dir, "lyrics_reference.json", evidence)
     transcript = None
     validation: dict[str, Any] = {"needs_review": True, "status": "unavailable", "lines": []}
     try:
         transcript = _timed_call(performance, "whisper", _transcribe, vocals_path, metadata, config,
-                                 reference_lines=document["lines"] if document else None, original_audio=original_audio)
+                                 reference_lines=document["lines"] if document else None, original_audio=original_audio,
+                                 whisper=whisper)
         _save_lyrics_evidence(artifacts_dir, "transcription.json", transcript)
     except RuntimeError as error:
         if document is None:
@@ -1138,8 +1140,11 @@ def _adapt_recording_reference(document, evidence, transcript, metadata, inspect
             {**evidence, "structure_lines": selected, "recording_presence": report})
 
 
-def _lyric_presence_inspector(vocals_path, original_audio, config):
-    """Reuse decoded audio, one model and bounded local retries across reference candidates."""
+def _lyric_presence_inspector(vocals_path, original_audio, config, whisper=None):
+    """Reuse decoded audio, one model and bounded local retries across reference candidates.
+
+    ``whisper`` returns the preparation's already loaded model, avoiding a second load of its weights.
+    """
     import numpy as np
 
     audio_cache, results = {}, {}
@@ -1172,7 +1177,7 @@ def _lyric_presence_inspector(vocals_path, original_audio, config):
                 audio_cache[source] = samples, rms, threshold
             samples, rms, threshold = audio_cache[source]
             if model is None:
-                model = _load_whisper_model(config["whisper_model"])
+                model = whisper() if whisper is not None else _load_whisper_model(config["whisper_model"])
             words = []
             # Overlap prevents a word cut by a chunk boundary from becoming evidence of absence.
             for offset in range(start_ms, end_ms, 14000):
@@ -2800,11 +2805,23 @@ def _load_whisper_model(model_name: str, cache_dir: Path | None = None):
     )
 
 
+def _shared_whisper_model(config: dict[str, Any]):
+    """Defer loading Whisper weights, then return the same model to every check of one preparation."""
+    loaded = []
+
+    def model():
+        if not loaded:
+            loaded.append(_load_whisper_model(config["whisper_model"]))
+        return loaded[0]
+
+    return model
+
+
 def _transcribe(
     vocals_path: Path, metadata: dict[str, Any], config: dict[str, Any], *, reference_lines: list | None = None,
-    original_audio: Path | None = None,
+    original_audio: Path | None = None, whisper=None,
 ) -> dict[str, Any]:
-    model = _load_whisper_model(config["whisper_model"])
+    model = whisper() if whisper is not None else _load_whisper_model(config["whisper_model"])
     stream_output = os.environ.get("KARAOKE_STREAM_OUTPUT") == "1"
     language = None if config["language"] == "auto" else config["language"]
     def decode(vad: bool, audio: Path = vocals_path, chunk_seconds: int = 15):
