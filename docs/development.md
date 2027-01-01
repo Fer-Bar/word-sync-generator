@@ -10,7 +10,7 @@ Usa Python 3.12 y `uv`. Instala o sincroniza dependencias cuando sea necesario:
 uv sync --dev
 source .venv/bin/activate
 uv run ruff check .
-uv run pytest
+uv run pytest -n auto
 ```
 
 Las pruebas de integración visual necesitan Chromium:
@@ -89,8 +89,22 @@ saltar fotogramas. El informe apunta el método inicial en `capture_backend` y
 marca `capture_fallback` si cambia a mitad del render.
 Reutiliza capturas vacías sin eliminar fotogramas. `draw_seconds`, `screenshot_seconds`,
 `captured_frames` y `reused_blank_frames` permiten distinguir dibujo y captura;
-`pipe_seconds` incluye espera por FFmpeg. NVENC se comprueba antes de usarse y tiene respaldo
+`pipe_seconds` incluye espera por FFmpeg. NVENC se comprueba una vez por render y tiene respaldo
 libx264; si falla durante el render, la captura se reinicia desde el principio.
+
+Con `--mode both`, karaoke y lyrics se codifican a la vez, cada uno con su propio Chromium y
+FFmpeg. La captura de cada modo sigue siendo secuencial: el estado de Braccato depende de los
+fotogramas anteriores, por eso no se reparte un mismo modo entre varias páginas. Si un modo
+falla, el otro se detiene en su siguiente fotograma y se informa el primer error.
+
+La máscara de desvanecimiento de los bordes solo se compone cuando alguna línea visible
+(más un margen para brillo, desenfoque y movimiento de palabras) puede alcanzar sus bandas.
+Fuera de ellas la máscara no cambia ningún píxel y omitirla ahorra un pase de composición
+de pantalla completa; las páginas cortas del modo lyrics son las que más lo aprovechan.
+
+Los fondos procedurales dibujan varios fotogramas en hilos y mantienen el orden. El grano del
+fondo cósmico se aplica con una tabla de 256 × 256 por canal calculada con la misma fórmula,
+por lo que los bytes del video no cambian.
 
 Para comparar cambios, utiliza la misma canción, resolución, fps, modo y hardware.
 Distingue mediciones locales de Colab y separa inferencia, captura, empaquetado y transferencias.
