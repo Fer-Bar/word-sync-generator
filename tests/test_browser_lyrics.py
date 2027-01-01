@@ -117,6 +117,23 @@ def test_karaoke_limits_context_to_three_lines_during_scroll_and_seeking(browser
             assert visible == 3
 
 
+@pytest.mark.parametrize("line_count,fades", [(1, False), (8, True)])
+def test_edge_fade_is_composited_only_when_ink_can_reach_it(browser_font, line_count, fades):
+    transcript = {"segments": [
+        {"start": 1, "end": 2, "words": [{"text": "Centered line", "start": 1, "end": 2}]}
+        for _ in range(line_count)
+    ]}
+    with browser_scene(scene_for(transcript, "lyrics"), browser_font) as page:
+        page.evaluate("t=>window.renderFrame(t)", 1.2)
+        skipped = page.evaluate("document.querySelector('#mount').classList.contains('unmasked')")
+        optimized = np.array(Image.open(io.BytesIO(page.screenshot(omit_background=True))))
+        page.evaluate("document.querySelector('#mount').classList.remove('unmasked')")
+        masked = np.array(Image.open(io.BytesIO(page.screenshot(omit_background=True))))
+    assert skipped is not fades
+    assert np.any(masked[..., 3] > 200)
+    assert np.array_equal(optimized, masked)
+
+
 @pytest.mark.parametrize("mode", ["lyrics", "karaoke"])
 @pytest.mark.parametrize("line_count", [1, 8])
 def test_lines_stay_centered_including_scaled_pages(browser_font, mode, line_count):
